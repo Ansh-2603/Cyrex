@@ -180,6 +180,86 @@ export interface ReconApiResponse {
   checkedAt: string;
 }
 
+export interface ReconHeadersResult {
+  target: string;
+  url: string;
+  resolvedIp: string;
+  statusCode: number;
+  redirectLocation: string | null;
+  grade: 'A+' | 'A' | 'B' | 'C' | 'D' | 'F';
+  score: number;
+  checks: Array<{
+    key: string;
+    label: string;
+    present: boolean;
+    value: string | null;
+    importance: 'High' | 'Medium' | 'Low';
+    recommendation: string;
+  }>;
+  disclosures: {
+    server: string | null;
+    poweredBy: string | null;
+  };
+  warnings: string[];
+  missingCount: number;
+  checkedAt: string;
+}
+
+export interface ReconDnsResult {
+  target: string;
+  records: {
+    a: string[];
+    aaaa: string[];
+    mx: Array<{ priority: number; exchange: string }>;
+    txt: string[];
+    ns: string[];
+    cname: string[];
+  };
+  emailSecurity: {
+    spf: {
+      present: boolean;
+      record: string | null;
+      policy: string | null;
+      status: 'Strong' | 'Moderate' | 'Weak' | 'Missing';
+      assessment: string;
+    };
+    dmarc: {
+      present: boolean;
+      record: string | null;
+      policy: string | null;
+      rua: string | null;
+      pct: string | null;
+      status: 'Strong' | 'Moderate' | 'Weak' | 'Missing';
+      assessment: string;
+    };
+  };
+  warnings: string[];
+  recordCount: number;
+  checkedAt: string;
+}
+
+export interface ReconSslResult {
+  target: string;
+  resolvedIp: string;
+  protocol: string | null;
+  cipher: string | null;
+  authorized: boolean;
+  authorizationError: string | null;
+  subject: string;
+  subjectOrg: string | null;
+  issuer: string;
+  issuerOrg: string | null;
+  validFrom: string;
+  validTo: string;
+  daysRemaining: number | null;
+  status: 'Valid' | 'Expiring Soon' | 'Expired' | 'Untrusted';
+  serialNumber: string | null;
+  fingerprint256: string | null;
+  altNames: string[];
+  warnings: string[];
+  checkedAt: string;
+}
+
 export interface AiAnalysisResult {
   title: string;
   severity: SeverityLevel;

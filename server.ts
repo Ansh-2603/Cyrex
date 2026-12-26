@@ -2,6 +2,8 @@ import 'dotenv/config';
 import express, { Request, Response } from 'express';
 import path from 'path';
 import dns from 'dns/promises';
+import http from 'http';
+import https from 'https';
 import net from 'net';
 import tls from 'tls';
 import { fileURLToPath } from 'url';
@@ -112,30 +114,297 @@ async function resolvePublicIps(hostname: string): Promise<{ ipv4: string[]; ipv
   return { ipv4, ipv6 };
 }
 
-function inspectTlsCertificate(hostname: string): Promise<{
+function parseAndValidateTargetUrl(raw: string): URL {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error('Please enter a target domain or URL.');
+  }
+  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed);
+  const candidate = hasScheme ? trimmed : `https://${trimmed}`;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error('Invalid target URL or domain name.');
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Only http:// and https:// URLs are permitted.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('URLs containing embedded credentials are not permitted.');
+  }
+  if (parsed.port && parsed.port !== '80' && parsed.port !== '443') {
+    throw new Error('Only standard HTTP/HTTPS ports (80, 443) are permitted.');
+  }
+
+  const hostname = parsed.hostname.toLowerCase().replace(/\.$/, '');
+  if (net.isIP(hostname)) {
+    throw new Error('Direct IP literals are blocked. Provide a valid public domain name.');
+  }
+  if (
+    hostname === 'localhost' ||
+    hostname.endsWith('.local') ||
+    hostname.endsWith('.internal') ||
+    hostname.endsWith('.localhost')
+  ) {
+    throw new Error('Internal or loopback hostnames are not permitted.');
+  }
+  if (!DOMAIN_REGEX.test(hostname)) {
+    throw new Error('Please enter a valid fully qualified domain name (e.g., example.com).');
+  }
+
+  parsed.hostname = hostname;
+  return parsed;
+}
+
+function getPreferredPublicIp(resolved: { ipv4: string[]; ipv6: string[] }): {
+  ip: string;
+  family: 4 | 6;
+} {
+  if (resolved.ipv4.length > 0) return { ip: resolved.ipv4[0], family: 4 };
+  if (resolved.ipv6.length > 0) return { ip: resolved.ipv6[0], family: 6 };
+  throw new Error('Target domain did not resolve to any public IP address.');
+}
+
+function safeFetchResponseHeaders(
+  parsedUrl: URL,
+  pinnedIp: string,
+  family: 4 | 6,
+  method: 'HEAD' | 'GET' = 'HEAD',
+): Promise<{ statusCode: number; headers: http.IncomingHttpHeaders }> {
+  return new Promise((resolve, reject) => {
+    const isHttps = parsedUrl.protocol === 'https:';
+    const port = parsedUrl.port ? Number(parsedUrl.port) : isHttps ? 443 : 80;
+    const reqPath = `${parsedUrl.pathname || '/'}${parsedUrl.search || ''}`;
+
+    const requestOptions: https.RequestOptions = {
+      hostname: pinnedIp,
+      port,
+      path: reqPath,
+      method,
+      family,
+      timeout: 6000,
+      headers: {
+        Host: parsedUrl.host,
+        'User-Agent': 'Cyrex-Passive-Header-Check/1.0',
+        Accept: '*/*',
+        Connection: 'close',
+      },
+      ...(isHttps ? { servername: parsedUrl.hostname, rejectUnauthorized: false } : {}),
+    };
+
+    const transport = isHttps ? https : http;
+    const req = transport.request(requestOptions, (res) => {
+      const statusCode = res.statusCode || 0;
+      const headers = res.headers;
+      res.resume();
+      resolve({ statusCode, headers });
+    });
+
+    req.setTimeout(6000, () => {
+      req.destroy(new Error('Target HTTP request timed out after 6 seconds.'));
+    });
+
+    req.on('error', (err) => {
+      reject(new Error(`Unable to fetch headers: ${err.message}`));
+    });
+
+    req.end();
+  });
+}
+
+function getHeaderString(headers: http.IncomingHttpHeaders, key: string): string | null {
+  const val = headers[key];
+  if (Array.isArray(val)) return val.join(', ').slice(0, 300);
+  if (typeof val === 'string' && val.trim().length > 0) return val.trim().slice(0, 300);
+  return null;
+}
+
+function gradeSecurityHeaders(
+  headers: http.IncomingHttpHeaders,
+  isHttps: boolean,
+): {
+  grade: 'A+' | 'A' | 'B' | 'C' | 'D' | 'F';
+  score: number;
+  checks: Array<{
+    key: string;
+    label: string;
+    present: boolean;
+    value: string | null;
+    importance: 'High' | 'Medium' | 'Low';
+    recommendation: string;
+  }>;
+  disclosures: { server: string | null; poweredBy: string | null };
+  warnings: string[];
+  missingCount: number;
+} {
+  const specs: Array<{
+    key: string;
+    label: string;
+    importance: 'High' | 'Medium' | 'Low';
+    weight: number;
+    recommendation: string;
+  }> = [
+    {
+      key: 'content-security-policy',
+      label: 'Content-Security-Policy',
+      importance: 'High',
+      weight: 25,
+      recommendation: 'Define a strict CSP to restrict script, style, and frame origins and mitigate XSS.',
+    },
+    {
+      key: 'strict-transport-security',
+      label: 'Strict-Transport-Security',
+      importance: 'High',
+      weight: 25,
+      recommendation: 'Set max-age=31536000; includeSubDomains over HTTPS to prevent protocol downgrade.',
+    },
+    {
+      key: 'x-frame-options',
+      label: 'X-Frame-Options',
+      importance: 'Medium',
+      weight: 20,
+      recommendation: 'Set DENY or SAMEORIGIN (or CSP frame-ancestors) to prevent clickjacking.',
+    },
+    {
+      key: 'x-content-type-options',
+      label: 'X-Content-Type-Options',
+      importance: 'Medium',
+      weight: 15,
+      recommendation: 'Set nosniff to prevent MIME-type sniffing attacks.',
+    },
+    {
+      key: 'referrer-policy',
+      label: 'Referrer-Policy',
+      importance: 'Low',
+      weight: 8,
+      recommendation: 'Set strict-origin-when-cross-origin or no-referrer to limit URL leakage.',
+    },
+    {
+      key: 'permissions-policy',
+      label: 'Permissions-Policy',
+      importance: 'Low',
+      weight: 7,
+      recommendation: 'Disable unused browser APIs such as camera, microphone, and geolocation.',
+    },
+  ];
+
+  let score = 0;
+  const warnings: string[] = [];
+
+  const checks = specs.map((spec) => {
+    const value = getHeaderString(headers, spec.key);
+    const present = Boolean(value);
+    if (present) {
+      score += spec.weight;
+      if (spec.key === 'x-content-type-options' && value?.toLowerCase() !== 'nosniff') {
+        score -= 5;
+        warnings.push('X-Content-Type-Options is present but not set to "nosniff".');
+      }
+      if (spec.key === 'strict-transport-security' && value && !/max-age=\d{6,}/i.test(value)) {
+        score -= 5;
+        warnings.push('Strict-Transport-Security max-age may be too short (< 100,000 seconds).');
+      }
+    } else {
+      warnings.push(`Missing ${spec.label} (${spec.importance} priority): ${spec.recommendation}`);
+    }
+    return {
+      key: spec.key,
+      label: spec.label,
+      present,
+      value,
+      importance: spec.importance,
+      recommendation: spec.recommendation,
+    };
+  });
+
+  const server = getHeaderString(headers, 'server');
+  const poweredBy = getHeaderString(headers, 'x-powered-by');
+
+  const hasBannerLeak = Boolean(
+    (server && /\d/.test(server)) || poweredBy,
+  );
+  if (server) {
+    if (/\d/.test(server)) {
+      score -= 5;
+      warnings.push(`Server banner discloses version details: "${server}". Strip version strings.`);
+    } else {
+      warnings.push(`Server header disclosed: "${server}". Consider suppressing proxy identifiers.`);
+    }
+  }
+  if (poweredBy) {
+    score -= 5;
+    warnings.push(`X-Powered-By header disclosed: "${poweredBy}". Disable framework fingerprinting.`);
+  }
+  if (!isHttps) {
+    score = Math.min(score, 55);
+    warnings.push('Target responded over plain HTTP. Redirect all traffic to HTTPS.');
+  }
+
+  score = Math.max(0, Math.min(100, score));
+  const missingCount = checks.filter((c) => !c.present).length;
+
+  let grade: 'A+' | 'A' | 'B' | 'C' | 'D' | 'F';
+  if (score >= 97 && isHttps && !hasBannerLeak) grade = 'A+';
+  else if (score >= 90) grade = 'A';
+  else if (score >= 75) grade = 'B';
+  else if (score >= 60) grade = 'C';
+  else if (score >= 40) grade = 'D';
+  else grade = 'F';
+
+  return {
+    grade,
+    score,
+    checks,
+    disclosures: { server, poweredBy },
+    warnings,
+    missingCount,
+  };
+}
+
+function inspectTlsCertificate(
+  hostname: string,
+  pinnedIp?: string,
+  family?: 4 | 6,
+): Promise<{
   protocol: string | null;
+  cipher: string | null;
   authorized: boolean;
+  authorizationError: string | null;
   subject: string;
+  subjectOrg: string | null;
   issuer: string;
+  issuerOrg: string | null;
   validFrom: string;
   validTo: string;
   daysRemaining: number | null;
+  status: 'Valid' | 'Expiring Soon' | 'Expired' | 'Untrusted';
+  serialNumber: string | null;
+  fingerprint256: string | null;
   altNames: string[];
+  warnings: string[];
 }> {
   return new Promise((resolve, reject) => {
     const socket = tls.connect(
       {
-        host: hostname,
+        host: pinnedIp || hostname,
         port: 443,
         servername: hostname,
+        ...(family ? { family } : {}),
         rejectUnauthorized: false,
-        timeout: 4500,
+        timeout: 5500,
       },
       () => {
         try {
           const cert = socket.getPeerCertificate(false);
           const protocol = socket.getProtocol();
+          const cipherInfo = socket.getCipher();
           const authorized = socket.authorized;
+          const authError = socket.authorizationError
+            ? String(socket.authorizationError)
+            : null;
           socket.end();
 
           if (!cert || Object.keys(cert).length === 0) {
@@ -149,25 +418,57 @@ function inspectTlsCertificate(hostname: string): Promise<{
               ? Math.floor((validToDate.getTime() - Date.now()) / (1000 * 60 * 60 * 24))
               : null;
 
-          const altNames = typeof cert.subjectaltname === 'string'
-            ? cert.subjectaltname
-                .split(',')
-                .map((s) => s.trim().replace(/^DNS:/, ''))
-                .slice(0, 20)
-            : [];
+          const altNames =
+            typeof cert.subjectaltname === 'string'
+              ? cert.subjectaltname
+                  .split(',')
+                  .map((s) => s.trim().replace(/^DNS:/, ''))
+                  .slice(0, 25)
+              : [];
 
           const subjectCN = cert.subject?.CN;
-          const issuerCN = cert.issuer?.CN || cert.issuer?.O;
+          const subjectO = cert.subject?.O;
+          const issuerCN = cert.issuer?.CN;
+          const issuerO = cert.issuer?.O;
+
+          const warnings: string[] = [];
+          let status: 'Valid' | 'Expiring Soon' | 'Expired' | 'Untrusted' = 'Valid';
+
+          if (!authorized) {
+            status = 'Untrusted';
+            warnings.push(`Certificate chain is not trusted: ${authError || 'verification failed'}.`);
+          }
+          if (daysRemaining !== null && daysRemaining < 0) {
+            status = 'Expired';
+            warnings.push(`Certificate expired ${Math.abs(daysRemaining)} day(s) ago.`);
+          } else if (daysRemaining !== null && daysRemaining <= 30) {
+            if (status === 'Valid') status = 'Expiring Soon';
+            warnings.push(`Certificate expires soon (${daysRemaining} day(s) remaining).`);
+          }
+          if (protocol === 'TLSv1' || protocol === 'TLSv1.1') {
+            warnings.push(`Deprecated protocol negotiated (${protocol}). Disable TLS versions below 1.2.`);
+          }
 
           resolve({
             protocol: protocol || null,
+            cipher: cipherInfo ? `${cipherInfo.name} (${cipherInfo.version})` : null,
             authorized,
+            authorizationError: authError,
             subject: Array.isArray(subjectCN) ? subjectCN[0] : subjectCN || hostname,
-            issuer: Array.isArray(issuerCN) ? issuerCN[0] : issuerCN || 'Unknown',
+            subjectOrg: Array.isArray(subjectO) ? subjectO[0] : subjectO || null,
+            issuer:
+              Array.isArray(issuerCN)
+                ? issuerCN[0]
+                : issuerCN || (Array.isArray(issuerO) ? issuerO[0] : issuerO) || 'Unknown',
+            issuerOrg: Array.isArray(issuerO) ? issuerO[0] : issuerO || null,
             validFrom: cert.valid_from || 'Unknown',
             validTo: cert.valid_to || 'Unknown',
             daysRemaining,
+            status,
+            serialNumber: cert.serialNumber || null,
+            fingerprint256: cert.fingerprint256 || null,
             altNames,
+            warnings,
           });
         } catch (err) {
           socket.destroy();
@@ -176,7 +477,7 @@ function inspectTlsCertificate(hostname: string): Promise<{
       },
     );
 
-    socket.setTimeout(4500, () => {
+    socket.setTimeout(5500, () => {
       socket.destroy();
       reject(new Error('TLS handshake timed out.'));
     });
@@ -188,6 +489,130 @@ function inspectTlsCertificate(hostname: string): Promise<{
   });
 }
 
+function parseSpfRecord(txtRecords: string[]): {
+  present: boolean;
+  record: string | null;
+  policy: string | null;
+  status: 'Strong' | 'Moderate' | 'Weak' | 'Missing';
+  assessment: string;
+} {
+  const spf = txtRecords.find((t) => t.toLowerCase().startsWith('v=spf1'));
+  if (!spf) {
+    return {
+      present: false,
+      record: null,
+      policy: null,
+      status: 'Missing',
+      assessment: 'No SPF TXT record found. Domain is more vulnerable to sender spoofing.',
+    };
+  }
+  const lower = spf.toLowerCase();
+  if (lower.includes('+all')) {
+    return {
+      present: true,
+      record: spf,
+      policy: '+all (Allow All)',
+      status: 'Weak',
+      assessment: 'SPF ends with +all, allowing any server to send mail as this domain.',
+    };
+  }
+  if (lower.includes('?all')) {
+    return {
+      present: true,
+      record: spf,
+      policy: '?all (Neutral)',
+      status: 'Weak',
+      assessment: 'SPF uses neutral (?all) which offers no spoofing enforcement.',
+    };
+  }
+  if (lower.includes('-all')) {
+    return {
+      present: true,
+      record: spf,
+      policy: '-all (Hard Fail)',
+      status: 'Strong',
+      assessment: 'SPF enforces hard fail (-all) for unauthorized sending hosts.',
+    };
+  }
+  if (lower.includes('~all')) {
+    return {
+      present: true,
+      record: spf,
+      policy: '~all (Soft Fail)',
+      status: 'Moderate',
+      assessment: 'SPF uses soft fail (~all). Consider pairing with enforced DMARC.',
+    };
+  }
+  return {
+    present: true,
+    record: spf,
+    policy: 'No all mechanism',
+    status: 'Moderate',
+    assessment: 'SPF record exists without an explicit trailing all mechanism.',
+  };
+}
+
+function parseDmarcRecord(dmarcTxtRecords: string[]): {
+  present: boolean;
+  record: string | null;
+  policy: string | null;
+  rua: string | null;
+  pct: string | null;
+  status: 'Strong' | 'Moderate' | 'Weak' | 'Missing';
+  assessment: string;
+} {
+  const dmarc = dmarcTxtRecords.find((t) => t.toLowerCase().startsWith('v=dmarc1'));
+  if (!dmarc) {
+    return {
+      present: false,
+      record: null,
+      policy: null,
+      rua: null,
+      pct: null,
+      status: 'Missing',
+      assessment: 'No _dmarc TXT record found. Add DMARC to protect against domain impersonation.',
+    };
+  }
+  const policyMatch = dmarc.match(/(?:^|;\s*)p\s*=\s*([a-zA-Z]+)/i);
+  const ruaMatch = dmarc.match(/(?:^|;\s*)rua\s*=\s*([^;]+)/i);
+  const pctMatch = dmarc.match(/(?:^|;\s*)pct\s*=\s*(\d+)/i);
+  const policy = policyMatch ? policyMatch[1].toLowerCase() : null;
+  const rua = ruaMatch ? ruaMatch[1].trim() : null;
+  const pct = pctMatch ? `${pctMatch[1]}%` : '100%';
+
+  if (policy === 'reject') {
+    return {
+      present: true,
+      record: dmarc,
+      policy: 'reject',
+      rua,
+      pct,
+      status: 'Strong',
+      assessment: 'DMARC policy enforces reject for failing messages.',
+    };
+  }
+  if (policy === 'quarantine') {
+    return {
+      present: true,
+      record: dmarc,
+      policy: 'quarantine',
+      rua,
+      pct,
+      status: 'Moderate',
+      assessment: 'DMARC quarantines failing mail. Moving to p=reject offers strongest protection.',
+    };
+  }
+  return {
+    present: true,
+    record: dmarc,
+    policy: policy || 'none',
+    rua,
+    pct,
+    status: 'Weak',
+    assessment: 'DMARC is in monitor-only mode (p=none) and does not block spoofed email.',
+  };
+}
+
 const SECURITY_HEADERS = [
   { key: 'strict-transport-security', label: 'Strict-Transport-Security', importance: 'High' },
   { key: 'content-security-policy', label: 'Content-Security-Policy', importance: 'High' },
@@ -196,6 +621,10 @@ const SECURITY_HEADERS = [
   { key: 'referrer-policy', label: 'Referrer-Policy', importance: 'Low' },
   { key: 'permissions-policy', label: 'Permissions-Policy', importance: 'Low' },
 ];
+
+const targetOnlySchema = z.object({
+  target: z.string().min(3).max(300),
+});
 
 const reconRequestSchema = z.object({
   target: z.string().min(3).max(255),
@@ -268,7 +697,174 @@ async function startServer() {
   });
 
   // ------------------------------------------------------------------
-  // Passive Recon & OSINT Endpoint (DNS, TLS, HTTP Security Headers)
+  // 1. POST /api/recon/headers — HTTP Security Headers & Grade
+  // ------------------------------------------------------------------
+  app.post('/api/recon/headers', async (req: Request, res: Response) => {
+    const clientIp = req.ip || 'unknown';
+    if (!checkRateLimit(`recon-headers:${clientIp}`, 25, 60_000)) {
+      res.status(429).json({ error: 'Rate limit exceeded. Please wait a minute before retrying.' });
+      return;
+    }
+
+    const parsed = targetOnlySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Provide a valid public URL or domain name.' });
+      return;
+    }
+
+    try {
+      const targetUrl = parseAndValidateTargetUrl(parsed.data.target);
+      const resolved = await resolvePublicIps(targetUrl.hostname);
+      const { ip, family } = getPreferredPublicIp(resolved);
+
+      let response: { statusCode: number; headers: http.IncomingHttpHeaders };
+      try {
+        response = await safeFetchResponseHeaders(targetUrl, ip, family, 'HEAD');
+        if (response.statusCode === 405 || response.statusCode === 403) {
+          response = await safeFetchResponseHeaders(targetUrl, ip, family, 'GET');
+        }
+      } catch {
+        response = await safeFetchResponseHeaders(targetUrl, ip, family, 'GET');
+      }
+
+      const analysis = gradeSecurityHeaders(response.headers, targetUrl.protocol === 'https:');
+      const redirectLocation = getHeaderString(response.headers, 'location');
+
+      res.json({
+        target: targetUrl.hostname,
+        url: targetUrl.toString(),
+        resolvedIp: ip,
+        statusCode: response.statusCode,
+        redirectLocation,
+        ...analysis,
+        checkedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to analyze HTTP security headers.',
+      });
+    }
+  });
+
+  // ------------------------------------------------------------------
+  // 2. POST /api/recon/dns — Native DNS Lookups + SPF/DMARC Inspection
+  // ------------------------------------------------------------------
+  app.post('/api/recon/dns', async (req: Request, res: Response) => {
+    const clientIp = req.ip || 'unknown';
+    if (!checkRateLimit(`recon-dns:${clientIp}`, 30, 60_000)) {
+      res.status(429).json({ error: 'Rate limit exceeded. Please wait a minute before retrying.' });
+      return;
+    }
+
+    const parsed = targetOnlySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Provide a valid domain name or URL.' });
+      return;
+    }
+
+    let hostname: string;
+    try {
+      hostname = normalizeHostname(parsed.data.target);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid target domain.' });
+      return;
+    }
+
+    try {
+      const [aRes, aaaaRes, mxRes, txtRes, nsRes, cnameRes, dmarcRes] = await Promise.allSettled([
+        dns.resolve4(hostname),
+        dns.resolve6(hostname),
+        dns.resolveMx(hostname),
+        dns.resolveTxt(hostname),
+        dns.resolveNs(hostname),
+        dns.resolveCname(hostname),
+        dns.resolveTxt(`_dmarc.${hostname}`),
+      ]);
+
+      const a = aRes.status === 'fulfilled' ? aRes.value.slice(0, 16) : [];
+      const aaaa = aaaaRes.status === 'fulfilled' ? aaaaRes.value.slice(0, 12) : [];
+      const mx =
+        mxRes.status === 'fulfilled'
+          ? [...mxRes.value]
+              .sort((x, y) => x.priority - y.priority)
+              .slice(0, 12)
+              .map((r) => ({ priority: r.priority, exchange: r.exchange }))
+          : [];
+      const txt =
+        txtRes.status === 'fulfilled'
+          ? txtRes.value.map((chunks) => chunks.join('')).slice(0, 20)
+          : [];
+      const ns = nsRes.status === 'fulfilled' ? nsRes.value.slice(0, 10) : [];
+      const cname = cnameRes.status === 'fulfilled' ? cnameRes.value.slice(0, 8) : [];
+      const dmarcTxt =
+        dmarcRes.status === 'fulfilled'
+          ? dmarcRes.value.map((chunks) => chunks.join('')).slice(0, 8)
+          : [];
+
+      const spf = parseSpfRecord(txt);
+      const dmarc = parseDmarcRecord(dmarcTxt);
+      const warnings: string[] = [];
+
+      if (a.some((ip) => isPrivateOrReservedIp(ip)) || aaaa.some((ip) => isPrivateOrReservedIp(ip))) {
+        warnings.push('One or more DNS A/AAAA records resolve to private or reserved IP ranges.');
+      }
+      if (!spf.present || spf.status === 'Weak') warnings.push(spf.assessment);
+      if (!dmarc.present || dmarc.status === 'Weak') warnings.push(dmarc.assessment);
+
+      const recordCount = a.length + aaaa.length + mx.length + txt.length + ns.length + cname.length;
+
+      res.json({
+        target: hostname,
+        records: { a, aaaa, mx, txt, ns, cname },
+        emailSecurity: { spf, dmarc },
+        warnings,
+        recordCount,
+        checkedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to perform DNS lookup.',
+      });
+    }
+  });
+
+  // ------------------------------------------------------------------
+  // 3. POST /api/recon/ssl — TLS/SSL Certificate & Protocol Inspection
+  // ------------------------------------------------------------------
+  app.post('/api/recon/ssl', async (req: Request, res: Response) => {
+    const clientIp = req.ip || 'unknown';
+    if (!checkRateLimit(`recon-ssl:${clientIp}`, 25, 60_000)) {
+      res.status(429).json({ error: 'Rate limit exceeded. Please wait a minute before retrying.' });
+      return;
+    }
+
+    const parsed = targetOnlySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Provide a valid public domain name or URL.' });
+      return;
+    }
+
+    try {
+      const targetUrl = parseAndValidateTargetUrl(parsed.data.target);
+      const resolved = await resolvePublicIps(targetUrl.hostname);
+      const { ip, family } = getPreferredPublicIp(resolved);
+      const cert = await inspectTlsCertificate(targetUrl.hostname, ip, family);
+
+      res.json({
+        target: targetUrl.hostname,
+        resolvedIp: ip,
+        ...cert,
+        checkedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to inspect TLS/SSL certificate.',
+      });
+    }
+  });
+
+  // ------------------------------------------------------------------
+  // Legacy Combined Passive Recon Endpoint
   // ------------------------------------------------------------------
   app.post('/api/recon/inspect', async (req: Request, res: Response) => {
     const clientIp = req.ip || 'unknown';
