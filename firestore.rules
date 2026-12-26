@@ -1,0 +1,286 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ------------------------------------------------------------------
+    // Global Helpers
+    // ------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwnerResource() {
+      return isSignedIn() && existing().ownerId == request.auth.uid;
+    }
+
+    function isValidEngagementRef(engagementId) {
+      return isValidId(engagementId)
+        && exists(/databases/$(database)/documents/engagements/$(engagementId))
+        && get(/databases/$(database)/documents/engagements/$(engagementId)).data.ownerId == request.auth.uid;
+    }
+
+    // ------------------------------------------------------------------
+    // Validation Blueprints (Synced with firebase-blueprint.json)
+    // ------------------------------------------------------------------
+    function isValidEngagement(data) {
+      return data.keys().hasAll([
+          'ownerId', 'projectName', 'clientName', 'targetScope',
+          'rulesOfEngagement', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'projectName', 'clientName', 'targetScope',
+          'rulesOfEngagement', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.projectName is string && data.projectName.size() >= 2 && data.projectName.size() <= 120
+        && data.clientName is string && data.clientName.size() >= 2 && data.clientName.size() <= 120
+        && data.targetScope is string && data.targetScope.size() >= 3 && data.targetScope.size() <= 500
+        && data.rulesOfEngagement is string && data.rulesOfEngagement.size() <= 4000
+        && data.status in ['Scoping', 'Active', 'Reporting', 'Completed']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFinding(data) {
+      return data.keys().hasAll([
+          'ownerId', 'engagementId', 'title', 'severity', 'cvssScore',
+          'cweId', 'affectedAsset', 'description', 'remediation',
+          'status', 'source', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'engagementId', 'title', 'severity', 'cvssScore',
+          'cweId', 'affectedAsset', 'description', 'remediation',
+          'status', 'source', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.engagementId is string && isValidId(data.engagementId)
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 160
+        && data.severity in ['Critical', 'High', 'Medium', 'Low', 'Info']
+        && data.cvssScore is number && data.cvssScore >= 0 && data.cvssScore <= 10
+        && data.cweId is string && data.cweId.size() <= 32
+        && data.affectedAsset is string && data.affectedAsset.size() <= 250
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 4000
+        && data.remediation is string && data.remediation.size() <= 4000
+        && data.status in ['Open', 'Confirmed', 'Remediated', 'Accepted']
+        && data.source in ['Manual', 'AI Analyzer', 'Recon']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReconScan(data) {
+      return data.keys().hasAll([
+          'ownerId', 'engagementId', 'target', 'scanType', 'status',
+          'summary', 'resultCount', 'highlights', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'engagementId', 'target', 'scanType', 'status',
+          'summary', 'resultCount', 'highlights', 'createdAt'
+        ])
+        && data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.engagementId is string && isValidId(data.engagementId)
+        && data.target is string && data.target.size() >= 3 && data.target.size() <= 255
+        && data.scanType in ['DNS & Headers', 'Subdomain Intel', 'TLS & Cert Check', 'WHOIS & Tech']
+        && data.status in ['Completed', 'Failed']
+        && data.summary is string && data.summary.size() <= 2000
+        && data.resultCount is number && data.resultCount >= 0 && data.resultCount <= 500
+        && data.highlights is list && data.highlights.size() <= 15
+        && (data.highlights.size() == 0 || (data.highlights[0] is string && data.highlights[0].size() <= 300))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidActivityLog(data) {
+      return data.keys().hasAll([
+          'ownerId', 'engagementId', 'action', 'detail', 'category', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'engagementId', 'action', 'detail', 'category', 'createdAt'
+        ])
+        && data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.engagementId is string && data.engagementId.size() <= 128
+        && data.action is string && data.action.size() >= 2 && data.action.size() <= 120
+        && data.detail is string && data.detail.size() <= 300
+        && data.category in ['engagement', 'finding', 'recon', 'ai', 'report']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSavedPayload(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'category', 'payload', 'notes', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'category', 'payload', 'notes', 'createdAt'
+        ])
+        && data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 100
+        && data.category in ['XSS', 'SQLi', 'Command Injection', 'SSRF', 'Path Traversal', 'Auth Bypass', 'Custom']
+        && data.payload is string && data.payload.size() >= 1 && data.payload.size() <= 2000
+        && data.notes is string && data.notes.size() <= 1000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidReport(data) {
+      return data.keys().hasAll([
+          'ownerId', 'engagementId', 'title', 'executiveSummary',
+          'findingCount', 'criticalHighCount', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'engagementId', 'title', 'executiveSummary',
+          'findingCount', 'criticalHighCount', 'createdAt'
+        ])
+        && data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.engagementId is string && isValidId(data.engagementId)
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 160
+        && data.executiveSummary is string && data.executiveSummary.size() >= 1 && data.executiveSummary.size() <= 8000
+        && data.findingCount is number && data.findingCount >= 0 && data.findingCount <= 1000
+        && data.criticalHighCount is number && data.criticalHighCount >= 0 && data.criticalHighCount <= 1000
+        && data.createdAt is timestamp;
+    }
+
+    // ------------------------------------------------------------------
+    // Engagements Collection
+    // ------------------------------------------------------------------
+    match /engagements/{engagementId} {
+      allow get: if isSignedIn() && isValidId(engagementId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerified()
+        && isValidId(engagementId)
+        && isValidEngagement(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(engagementId)
+        && isValidEngagement(incoming())
+        && existing().ownerId == request.auth.uid
+        && existing().status != 'Completed'
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['projectName', 'clientName', 'targetScope', 'rulesOfEngagement', 'status', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+        );
+
+      allow delete: if isVerified() && isValidId(engagementId) && isOwnerResource();
+    }
+
+    // ------------------------------------------------------------------
+    // Findings Collection
+    // ------------------------------------------------------------------
+    match /findings/{findingId} {
+      allow get: if isSignedIn() && isValidId(findingId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerified()
+        && isValidId(findingId)
+        && isValidFinding(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isValidEngagementRef(incoming().engagementId);
+
+      allow update: if isVerified()
+        && isValidId(findingId)
+        && isValidFinding(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().engagementId == existing().engagementId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['title', 'severity', 'cvssScore', 'cweId', 'affectedAsset', 'description', 'remediation', 'status', 'updatedAt'])
+        );
+
+      allow delete: if isVerified() && isValidId(findingId) && isOwnerResource();
+    }
+
+    // ------------------------------------------------------------------
+    // Recon Scans Collection (append-only)
+    // ------------------------------------------------------------------
+    match /reconScans/{scanId} {
+      allow get: if isSignedIn() && isValidId(scanId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerified()
+        && isValidId(scanId)
+        && isValidReconScan(incoming())
+        && incoming().createdAt == request.time
+        && isValidEngagementRef(incoming().engagementId);
+
+      allow update: if false;
+      allow delete: if isVerified() && isValidId(scanId) && isOwnerResource();
+    }
+
+    // ------------------------------------------------------------------
+    // Activity Logs Collection (append-only audit feed)
+    // ------------------------------------------------------------------
+    match /activityLogs/{logId} {
+      allow get: if isSignedIn() && isValidId(logId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerified()
+        && isValidId(logId)
+        && isValidActivityLog(incoming())
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if isVerified() && isValidId(logId) && isOwnerResource();
+    }
+
+    // ------------------------------------------------------------------
+    // Saved Payloads Collection
+    // ------------------------------------------------------------------
+    match /savedPayloads/{payloadId} {
+      allow get: if isSignedIn() && isValidId(payloadId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerified()
+        && isValidId(payloadId)
+        && isValidSavedPayload(incoming())
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if isVerified() && isValidId(payloadId) && isOwnerResource();
+    }
+
+    // ------------------------------------------------------------------
+    // Reports Collection (append-only snapshots)
+    // ------------------------------------------------------------------
+    match /reports/{reportId} {
+      allow get: if isSignedIn() && isValidId(reportId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerified()
+        && isValidId(reportId)
+        && isValidReport(incoming())
+        && incoming().createdAt == request.time
+        && isValidEngagementRef(incoming().engagementId);
+
+      allow update: if false;
+      allow delete: if isVerified() && isValidId(reportId) && isOwnerResource();
+    }
+  }
+}

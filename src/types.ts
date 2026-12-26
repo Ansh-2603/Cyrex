@@ -1,0 +1,219 @@
+export type EngagementStatus = 'Scoping' | 'Active' | 'Reporting' | 'Completed';
+export type SeverityLevel = 'Critical' | 'High' | 'Medium' | 'Low' | 'Info';
+export type FindingStatus = 'Open' | 'Confirmed' | 'Remediated' | 'Accepted';
+export type FindingSource = 'Manual' | 'AI Analyzer' | 'Recon';
+export type ScanType = 'DNS & Headers' | 'Subdomain Intel' | 'TLS & Cert Check' | 'WHOIS & Tech';
+export type ActivityCategory = 'engagement' | 'finding' | 'recon' | 'ai' | 'report';
+export type PayloadCategory =
+  | 'XSS'
+  | 'SQLi'
+  | 'Command Injection'
+  | 'SSRF'
+  | 'Path Traversal'
+  | 'Auth Bypass'
+  | 'Custom';
+
+export type NavTab =
+  | 'dashboard'
+  | 'engagements'
+  | 'recon'
+  | 'analyzer'
+  | 'payloads'
+  | 'reports';
+
+// Synced verbatim with firebase-blueprint.json constraints
+export const BLUEPRINT_LIMITS = {
+  idPattern: /^[a-zA-Z0-9_-]+$/,
+  engagement: {
+    projectNameMin: 2,
+    projectNameMax: 120,
+    clientNameMin: 2,
+    clientNameMax: 120,
+    targetScopeMin: 3,
+    targetScopeMax: 500,
+    rulesMax: 4000,
+  },
+  finding: {
+    titleMin: 3,
+    titleMax: 160,
+    cweMax: 32,
+    assetMax: 250,
+    descriptionMax: 4000,
+    remediationMax: 4000,
+  },
+  recon: {
+    targetMin: 3,
+    targetMax: 255,
+    summaryMax: 2000,
+    highlightsMax: 15,
+    highlightItemMax: 300,
+  },
+  activity: {
+    actionMax: 120,
+    detailMax: 300,
+  },
+  payload: {
+    nameMin: 2,
+    nameMax: 100,
+    payloadMax: 2000,
+    notesMax: 1000,
+  },
+  report: {
+    titleMin: 3,
+    titleMax: 160,
+    summaryMax: 8000,
+  },
+} as const;
+
+export interface TimestampLike {
+  toDate: () => Date;
+  toMillis: () => number;
+}
+
+export interface Engagement {
+  id: string;
+  ownerId: string;
+  projectName: string;
+  clientName: string;
+  targetScope: string;
+  rulesOfEngagement: string;
+  status: EngagementStatus;
+  createdAt: TimestampLike | null;
+  updatedAt: TimestampLike | null;
+}
+
+export interface Finding {
+  id: string;
+  ownerId: string;
+  engagementId: string;
+  title: string;
+  severity: SeverityLevel;
+  cvssScore: number;
+  cweId: string;
+  affectedAsset: string;
+  description: string;
+  remediation: string;
+  status: FindingStatus;
+  source: FindingSource;
+  createdAt: TimestampLike | null;
+  updatedAt: TimestampLike | null;
+}
+
+export interface ReconScan {
+  id: string;
+  ownerId: string;
+  engagementId: string;
+  target: string;
+  scanType: ScanType;
+  status: 'Completed' | 'Failed';
+  summary: string;
+  resultCount: number;
+  highlights: string[];
+  createdAt: TimestampLike | null;
+}
+
+export interface ActivityLog {
+  id: string;
+  ownerId: string;
+  engagementId: string;
+  action: string;
+  detail: string;
+  category: ActivityCategory;
+  createdAt: TimestampLike | null;
+}
+
+export interface SavedPayload {
+  id: string;
+  ownerId: string;
+  name: string;
+  category: PayloadCategory;
+  payload: string;
+  notes: string;
+  createdAt: TimestampLike | null;
+}
+
+export interface ReportRecord {
+  id: string;
+  ownerId: string;
+  engagementId: string;
+  title: string;
+  executiveSummary: string;
+  findingCount: number;
+  criticalHighCount: number;
+  createdAt: TimestampLike | null;
+}
+
+export interface ReconApiResponse {
+  target: string;
+  scanType: ScanType;
+  status: 'Completed' | 'Failed';
+  summary: string;
+  resultCount: number;
+  highlights: string[];
+  dnsRecords: {
+    a: string[];
+    aaaa: string[];
+    mx: string[];
+    txt: string[];
+    ns: string[];
+    cname: string[];
+  };
+  headers: {
+    statusCode: number | null;
+    checks: Array<{ label: string; present: boolean; value: string | null; importance: string }>;
+    serverBanner: string | null;
+    poweredBy: string | null;
+    fetchError: string | null;
+  } | null;
+  tls: {
+    protocol: string | null;
+    authorized: boolean;
+    subject: string;
+    issuer: string;
+    validFrom: string;
+    validTo: string;
+    daysRemaining: number | null;
+    altNames: string[];
+  } | null;
+  subdomains: Array<{ host: string; ips: string[] }>;
+  techHints: string[];
+  checkedAt: string;
+}
+
+export interface AiAnalysisResult {
+  title: string;
+  severity: SeverityLevel;
+  cvssScore: number;
+  cweId: string;
+  summary: string;
+  impact: string;
+  verificationSteps: string[];
+  remediation: string;
+  secureExample: string;
+}
+
+export function formatRelativeTime(ts: TimestampLike | null | undefined): string {
+  if (!ts) return 'Just now';
+  const date = typeof ts.toDate === 'function' ? ts.toDate() : null;
+  if (!date) return 'Just now';
+  const diffSec = Math.floor((Date.now() - date.getTime()) / 1000);
+  if (diffSec < 60) return 'Just now';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  if (diffSec < 604800) return `${Math.floor(diffSec / 86400)}d ago`;
+  return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+export function formatShortDate(ts: TimestampLike | null | undefined): string {
+  if (!ts || typeof ts.toDate !== 'function') return 'Pending';
+  return ts.toDate().toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
+}
+
+export function extractDomainFromScope(scope: string): string {
+  const match = scope.match(/(?:https?:\/\/)?(?:www\.)?([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)/);
+  return match ? match[1].toLowerCase() : '';
+}

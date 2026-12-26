@@ -1,0 +1,6 @@
+{
+  "name": "Cyrex",
+  "description": "Ethical hacking and penetration testing workbench for managing authorized engagements, reconnaissance, vulnerability analysis, payloads, and reports.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

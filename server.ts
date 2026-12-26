@@ -1,0 +1,647 @@
+import 'dotenv/config';
+import express, { Request, Response } from 'express';
+import path from 'path';
+import dns from 'dns/promises';
+import net from 'net';
+import tls from 'tls';
+import { fileURLToPath } from 'url';
+import { GoogleGenAI } from '@google/genai';
+import { z } from 'zod';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+const isProd = process.env.NODE_ENV === 'production';
+
+// Shared server-side Gemini client using Interactions API
+function getGeminiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is not configured in the server environment.');
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+}
+
+// Simple in-memory rate limiter (per IP, 30 requests/min for API routes)
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+function checkRateLimit(key: string, max = 30, windowMs = 60_000): boolean {
+  const now = Date.now();
+  const bucket = rateBuckets.get(key);
+  if (!bucket || now > bucket.resetAt) {
+    rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (bucket.count >= max) return false;
+  bucket.count += 1;
+  return true;
+}
+
+// Strict SSRF protection helpers
+const DOMAIN_REGEX = /^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$/;
+
+function isPrivateOrReservedIp(ip: string): boolean {
+  if (net.isIPv4(ip)) {
+    const parts = ip.split('.').map(Number);
+    if (parts.length !== 4) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (net.isIPv6(ip)) {
+    const lower = ip.toLowerCase();
+    if (lower === '::1' || lower === '::') return true;
+    if (lower.startsWith('fc') || lower.startsWith('fd')) return true;
+    if (lower.startsWith('fe80') || lower.startsWith('ff')) return true;
+    if (lower.startsWith('::ffff:')) {
+      return isPrivateOrReservedIp(lower.replace('::ffff:', ''));
+    }
+    return false;
+  }
+  return true;
+}
+
+function normalizeHostname(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  let candidate = trimmed;
+  if (candidate.startsWith('http://') || candidate.startsWith('https://')) {
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('Only HTTP/HTTPS targets are permitted.');
+      }
+      candidate = parsed.hostname.toLowerCase();
+    } catch {
+      throw new Error('Invalid target URL or hostname.');
+    }
+  }
+  candidate = candidate.replace(/\.$/, '');
+  if (net.isIP(candidate)) {
+    throw new Error('Direct IP literals are blocked. Provide a valid public domain name.');
+  }
+  if (candidate === 'localhost' || candidate.endsWith('.local') || candidate.endsWith('.internal')) {
+    throw new Error('Internal or loopback hostnames are not permitted.');
+  }
+  if (!DOMAIN_REGEX.test(candidate)) {
+    throw new Error('Please enter a valid fully qualified domain name (e.g., example.com).');
+  }
+  return candidate;
+}
+
+async function resolvePublicIps(hostname: string): Promise<{ ipv4: string[]; ipv6: string[] }> {
+  const [ipv4Res, ipv6Res] = await Promise.allSettled([
+    dns.resolve4(hostname),
+    dns.resolve6(hostname),
+  ]);
+  const ipv4 = ipv4Res.status === 'fulfilled' ? ipv4Res.value : [];
+  const ipv6 = ipv6Res.status === 'fulfilled' ? ipv6Res.value : [];
+
+  for (const ip of [...ipv4, ...ipv6]) {
+    if (isPrivateOrReservedIp(ip)) {
+      throw new Error('Resolved address points to a private or reserved network and was blocked.');
+    }
+  }
+  return { ipv4, ipv6 };
+}
+
+function inspectTlsCertificate(hostname: string): Promise<{
+  protocol: string | null;
+  authorized: boolean;
+  subject: string;
+  issuer: string;
+  validFrom: string;
+  validTo: string;
+  daysRemaining: number | null;
+  altNames: string[];
+}> {
+  return new Promise((resolve, reject) => {
+    const socket = tls.connect(
+      {
+        host: hostname,
+        port: 443,
+        servername: hostname,
+        rejectUnauthorized: false,
+        timeout: 4500,
+      },
+      () => {
+        try {
+          const cert = socket.getPeerCertificate(false);
+          const protocol = socket.getProtocol();
+          const authorized = socket.authorized;
+          socket.end();
+
+          if (!cert || Object.keys(cert).length === 0) {
+            reject(new Error('No TLS certificate presented on port 443.'));
+            return;
+          }
+
+          const validToDate = cert.valid_to ? new Date(cert.valid_to) : null;
+          const daysRemaining =
+            validToDate && !Number.isNaN(validToDate.getTime())
+              ? Math.floor((validToDate.getTime() - Date.now()) / (1000 * 60 * 60 * 24))
+              : null;
+
+          const altNames = typeof cert.subjectaltname === 'string'
+            ? cert.subjectaltname
+                .split(',')
+                .map((s) => s.trim().replace(/^DNS:/, ''))
+                .slice(0, 20)
+            : [];
+
+          const subjectCN = cert.subject?.CN;
+          const issuerCN = cert.issuer?.CN || cert.issuer?.O;
+
+          resolve({
+            protocol: protocol || null,
+            authorized,
+            subject: Array.isArray(subjectCN) ? subjectCN[0] : subjectCN || hostname,
+            issuer: Array.isArray(issuerCN) ? issuerCN[0] : issuerCN || 'Unknown',
+            validFrom: cert.valid_from || 'Unknown',
+            validTo: cert.valid_to || 'Unknown',
+            daysRemaining,
+            altNames,
+          });
+        } catch (err) {
+          socket.destroy();
+          reject(err);
+        }
+      },
+    );
+
+    socket.setTimeout(4500, () => {
+      socket.destroy();
+      reject(new Error('TLS handshake timed out.'));
+    });
+
+    socket.on('error', (err) => {
+      socket.destroy();
+      reject(new Error(`TLS connection failed: ${err.message}`));
+    });
+  });
+}
+
+const SECURITY_HEADERS = [
+  { key: 'strict-transport-security', label: 'Strict-Transport-Security', importance: 'High' },
+  { key: 'content-security-policy', label: 'Content-Security-Policy', importance: 'High' },
+  { key: 'x-frame-options', label: 'X-Frame-Options', importance: 'Medium' },
+  { key: 'x-content-type-options', label: 'X-Content-Type-Options', importance: 'Medium' },
+  { key: 'referrer-policy', label: 'Referrer-Policy', importance: 'Low' },
+  { key: 'permissions-policy', label: 'Permissions-Policy', importance: 'Low' },
+];
+
+const reconRequestSchema = z.object({
+  target: z.string().min(3).max(255),
+  scanType: z.enum(['DNS & Headers', 'Subdomain Intel', 'TLS & Cert Check', 'WHOIS & Tech']),
+});
+
+const analyzeRequestSchema = z.object({
+  input: z.string().min(10).max(16000),
+  contextType: z.enum(['Source Code', 'HTTP Request / Response', 'Configuration / IaC', 'Observation Note']),
+  engagementScope: z.string().max(500).optional(),
+});
+
+const reportSummarySchema = z.object({
+  projectName: z.string().min(1).max(120),
+  clientName: z.string().min(1).max(120),
+  targetScope: z.string().min(1).max(500),
+  findings: z
+    .array(
+      z.object({
+        title: z.string().max(160),
+        severity: z.enum(['Critical', 'High', 'Medium', 'Low', 'Info']),
+        cvssScore: z.number().min(0).max(10),
+        status: z.string().max(32),
+      }),
+    )
+    .max(100),
+  scanCount: z.number().min(0).max(500),
+});
+
+function formatGeminiError(err: unknown): { status: number; message: string } {
+  const raw = err instanceof Error ? err.message : String(err);
+  if (raw.includes('GEMINI_API_KEY is not configured')) {
+    return {
+      status: 503,
+      message: 'AI analysis is unavailable because GEMINI_API_KEY is not configured in Settings > Secrets.',
+    };
+  }
+  if (raw.includes('API_KEY_INVALID') || raw.includes('PERMISSION_DENIED') || raw.includes('403')) {
+    return {
+      status: 403,
+      message: 'Gemini API authentication failed. Please verify your API key in Settings > Secrets.',
+    };
+  }
+  if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429')) {
+    return {
+      status: 429,
+      message: 'Gemini API quota reached. Please retry shortly or check your API plan in Settings > Secrets.',
+    };
+  }
+  return {
+    status: 500,
+    message: `Analysis failed: ${raw.slice(0, 240)}`,
+  };
+}
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '100kb' }));
+
+  // Basic security headers for API and app responses
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ status: 'ok', service: 'cyrex-workbench' });
+  });
+
+  // ------------------------------------------------------------------
+  // Passive Recon & OSINT Endpoint (DNS, TLS, HTTP Security Headers)
+  // ------------------------------------------------------------------
+  app.post('/api/recon/inspect', async (req: Request, res: Response) => {
+    const clientIp = req.ip || 'unknown';
+    if (!checkRateLimit(`recon:${clientIp}`, 20, 60_000)) {
+      res.status(429).json({ error: 'Rate limit exceeded. Please wait a minute before running another check.' });
+      return;
+    }
+
+    const parsed = reconRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid scan request. Provide a valid domain name and check type.' });
+      return;
+    }
+
+    let hostname: string;
+    try {
+      hostname = normalizeHostname(parsed.data.target);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid target hostname.' });
+      return;
+    }
+
+    const { scanType } = parsed.data;
+    const highlights: string[] = [];
+
+    try {
+      const { ipv4, ipv6 } = await resolvePublicIps(hostname);
+
+      const [mxRes, txtRes, nsRes, cnameRes] = await Promise.allSettled([
+        dns.resolveMx(hostname),
+        dns.resolveTxt(hostname),
+        dns.resolveNs(hostname),
+        dns.resolveCname(hostname),
+      ]);
+
+      const dnsRecords = {
+        a: ipv4.slice(0, 12),
+        aaaa: ipv6.slice(0, 8),
+        mx: mxRes.status === 'fulfilled'
+          ? mxRes.value.map((r) => `${r.priority} ${r.exchange}`).slice(0, 10)
+          : [],
+        txt: txtRes.status === 'fulfilled'
+          ? txtRes.value.map((chunks) => chunks.join('')).slice(0, 10)
+          : [],
+        ns: nsRes.status === 'fulfilled' ? nsRes.value.slice(0, 8) : [],
+        cname: cnameRes.status === 'fulfilled' ? cnameRes.value.slice(0, 6) : [],
+      };
+
+      if (ipv4.length > 0) highlights.push(`A records: ${ipv4.slice(0, 4).join(', ')}`);
+      if (dnsRecords.ns.length > 0) highlights.push(`Nameservers: ${dnsRecords.ns.slice(0, 3).join(', ')}`);
+      if (dnsRecords.mx.length > 0) highlights.push(`MX records found: ${dnsRecords.mx.length}`);
+
+      let headersResult: {
+        statusCode: number | null;
+        checks: Array<{ label: string; present: boolean; value: string | null; importance: string }>;
+        serverBanner: string | null;
+        poweredBy: string | null;
+        fetchError: string | null;
+      } | null = null;
+
+      if (scanType === 'DNS & Headers' || scanType === 'WHOIS & Tech') {
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 5000);
+          const response = await fetch(`https://${hostname}/`, {
+            method: 'HEAD',
+            redirect: 'manual',
+            signal: controller.signal,
+            headers: { 'User-Agent': 'Cyrex-Passive-Header-Check/1.0' },
+          });
+          clearTimeout(timer);
+
+          const checks = SECURITY_HEADERS.map((h) => {
+            const val = response.headers.get(h.key);
+            return {
+              label: h.label,
+              present: Boolean(val),
+              value: val ? val.slice(0, 220) : null,
+              importance: h.importance,
+            };
+          });
+
+          const missingCount = checks.filter((c) => !c.present).length;
+          const serverBanner = response.headers.get('server');
+          const poweredBy = response.headers.get('x-powered-by');
+
+          if (missingCount > 0) {
+            highlights.push(`Missing ${missingCount} of ${checks.length} security headers`);
+          } else {
+            highlights.push('All 6 checked HTTP security headers are present');
+          }
+          if (serverBanner) highlights.push(`Server banner disclosed: ${serverBanner.slice(0, 80)}`);
+          if (poweredBy) highlights.push(`X-Powered-By disclosed: ${poweredBy.slice(0, 80)}`);
+
+          headersResult = {
+            statusCode: response.status,
+            checks,
+            serverBanner: serverBanner ? serverBanner.slice(0, 120) : null,
+            poweredBy: poweredBy ? poweredBy.slice(0, 120) : null,
+            fetchError: null,
+          };
+        } catch (err) {
+          headersResult = {
+            statusCode: null,
+            checks: SECURITY_HEADERS.map((h) => ({
+              label: h.label,
+              present: false,
+              value: null,
+              importance: h.importance,
+            })),
+            serverBanner: null,
+            poweredBy: null,
+            fetchError: err instanceof Error ? err.message : 'Unable to fetch HTTPS headers.',
+          };
+          highlights.push('HTTPS HEAD probe did not complete');
+        }
+      }
+
+      let tlsResult = null;
+      if (scanType === 'TLS & Cert Check' || scanType === 'DNS & Headers') {
+        try {
+          tlsResult = await inspectTlsCertificate(hostname);
+          highlights.push(
+            `TLS ${tlsResult.protocol || 'unknown'} · Issuer: ${tlsResult.issuer}${
+              tlsResult.daysRemaining !== null ? ` · ${tlsResult.daysRemaining}d left` : ''
+            }`,
+          );
+        } catch (err) {
+          highlights.push(err instanceof Error ? err.message.slice(0, 140) : 'TLS check failed');
+        }
+      }
+
+      // Passive subdomain DNS resolution for a curated small list of common prefixes
+      let discoveredSubdomains: Array<{ host: string; ips: string[] }> = [];
+      if (scanType === 'Subdomain Intel') {
+        const commonPrefixes = ['www', 'api', 'app', 'portal', 'mail', 'dev', 'staging', 'docs', 'cdn', 'status'];
+        const checks = await Promise.allSettled(
+          commonPrefixes.map(async (sub) => {
+            const fqdn = `${sub}.${hostname}`;
+            const ips = await dns.resolve4(fqdn);
+            const publicIps = ips.filter((ip) => !isPrivateOrReservedIp(ip));
+            return publicIps.length > 0 ? { host: fqdn, ips: publicIps.slice(0, 3) } : null;
+          }),
+        );
+        discoveredSubdomains = checks
+          .filter((r): r is PromiseFulfilledResult<{ host: string; ips: string[] } | null> => r.status === 'fulfilled')
+          .map((r) => r.value)
+          .filter((v): v is { host: string; ips: string[] } => v !== null);
+
+        highlights.push(`Resolved ${discoveredSubdomains.length} common public subdomains`);
+        for (const sub of discoveredSubdomains.slice(0, 4)) {
+          highlights.push(`Subdomain: ${sub.host} -> ${sub.ips[0]}`);
+        }
+      }
+
+      // DNS / Email posture hints for WHOIS & Tech
+      const techHints: string[] = [];
+      if (scanType === 'WHOIS & Tech' || scanType === 'DNS & Headers') {
+        const hasSpf = dnsRecords.txt.some((t) => t.toLowerCase().includes('v=spf1'));
+        techHints.push(hasSpf ? 'SPF TXT record configured' : 'No SPF TXT record detected');
+        if (headersResult?.serverBanner) techHints.push(`Server: ${headersResult.serverBanner}`);
+        if (headersResult?.poweredBy) techHints.push(`Runtime header: ${headersResult.poweredBy}`);
+        for (const txt of dnsRecords.txt.slice(0, 6)) {
+          if (txt.includes('google-site-verification')) techHints.push('Google Workspace / Search verification TXT found');
+          if (txt.includes('MS=')) techHints.push('Microsoft 365 verification TXT found');
+        }
+      }
+
+      const resultCount =
+        dnsRecords.a.length +
+        dnsRecords.aaaa.length +
+        dnsRecords.mx.length +
+        dnsRecords.ns.length +
+        dnsRecords.txt.length +
+        discoveredSubdomains.length;
+
+      const summary = `Passive ${scanType} check completed for ${hostname}. Collected ${resultCount} DNS/discovery records${
+        headersResult?.statusCode ? `, HTTPS ${headersResult.statusCode}` : ''
+      }${tlsResult?.protocol ? `, ${tlsResult.protocol}` : ''}.`;
+
+      res.json({
+        target: hostname,
+        scanType,
+        status: 'Completed',
+        summary,
+        resultCount,
+        highlights: highlights.slice(0, 15),
+        dnsRecords,
+        headers: headersResult,
+        tls: tlsResult,
+        subdomains: discoveredSubdomains,
+        techHints,
+        checkedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to inspect target hostname.',
+      });
+    }
+  });
+
+  // ------------------------------------------------------------------
+  // AI Vulnerability Analyzer Endpoint (Gemini Interactions API)
+  // ------------------------------------------------------------------
+  app.post('/api/ai/analyze', async (req: Request, res: Response) => {
+    const clientIp = req.ip || 'unknown';
+    if (!checkRateLimit(`ai:${clientIp}`, 15, 60_000)) {
+      res.status(429).json({ error: 'Rate limit exceeded. Please wait before submitting another analysis.' });
+      return;
+    }
+
+    const parsed = analyzeRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Provide between 10 and 16,000 characters to analyze.' });
+      return;
+    }
+
+    const { input, contextType, engagementScope } = parsed.data;
+
+    try {
+      const ai = getGeminiClient();
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        store: false,
+        system_instruction:
+          'You are Cyrex, a senior defensive application security reviewer assisting with authorized penetration testing. Analyze the provided artifact strictly from a defensive security assessment perspective: identify the highest-priority vulnerability or misconfiguration, estimate a realistic CVSS v3.1 base score, cite the relevant CWE ID, explain business impact, provide safe non-destructive verification guidance suitable for authorized testing, and give concrete remediation steps with a hardened code or configuration example. Never produce weaponized exploits or destructive payloads.',
+        input: `Artifact Type: ${contextType}\nAuthorized Scope Context: ${engagementScope || 'Authorized test environment'}\n\nArtifact Content:\n${input}`,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              title: { type: 'string', description: 'Concise vulnerability title.' },
+              severity: {
+                type: 'string',
+                enum: ['Critical', 'High', 'Medium', 'Low', 'Info'],
+              },
+              cvssScore: { type: 'number', description: 'Estimated CVSS v3.1 base score between 0 and 10.' },
+              cweId: { type: 'string', description: 'Relevant CWE identifier such as CWE-89.' },
+              summary: { type: 'string', description: 'Clear explanation of the root cause.' },
+              impact: { type: 'string', description: 'Potential confidentiality, integrity, and availability impact.' },
+              verificationSteps: {
+                type: 'array',
+                items: { type: 'string' },
+                description: '3 to 5 safe, non-destructive verification steps for authorized testing.',
+              },
+              remediation: { type: 'string', description: 'Concrete remediation guidance.' },
+              secureExample: { type: 'string', description: 'Hardened code or configuration snippet.' },
+            },
+            required: [
+              'title',
+              'severity',
+              'cvssScore',
+              'cweId',
+              'summary',
+              'impact',
+              'verificationSteps',
+              'remediation',
+              'secureExample',
+            ],
+          },
+        },
+      });
+
+      const rawText = interaction.output_text?.trim();
+      if (!rawText) {
+        res.status(502).json({ error: 'The model returned an empty response. Please try again.' });
+        return;
+      }
+
+      const analysis = JSON.parse(rawText);
+      res.json({ analysis });
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // ------------------------------------------------------------------
+  // AI Report Executive Summary Endpoint
+  // ------------------------------------------------------------------
+  app.post('/api/ai/report-summary', async (req: Request, res: Response) => {
+    const clientIp = req.ip || 'unknown';
+    if (!checkRateLimit(`report:${clientIp}`, 10, 60_000)) {
+      res.status(429).json({ error: 'Rate limit exceeded. Please wait before generating another summary.' });
+      return;
+    }
+
+    const parsed = reportSummarySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid engagement data for summary generation.' });
+      return;
+    }
+
+    const { projectName, clientName, targetScope, findings, scanCount } = parsed.data;
+    const findingsText =
+      findings.length > 0
+        ? findings
+            .map((f) => `- [${f.severity} / CVSS ${f.cvssScore}] ${f.title} (${f.status})`)
+            .join('\n')
+        : 'No vulnerabilities recorded yet.';
+
+    try {
+      const ai = getGeminiClient();
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        store: false,
+        system_instruction:
+          'You are writing a concise, executive-ready penetration test summary for a CISO and engineering leadership. Write 2 to 3 crisp plain-text paragraphs covering engagement scope, overall risk posture grounded strictly in the listed findings, and prioritized remediation order. Do not invent findings or metrics not present in the input.',
+        input: `Engagement: ${projectName}\nClient: ${clientName}\nAuthorized Scope: ${targetScope}\nRecon Scans Completed: ${scanCount}\nRecorded Findings:\n${findingsText}`,
+      });
+
+      const summary = interaction.output_text?.trim();
+      if (!summary) {
+        res.status(502).json({ error: 'The model returned an empty executive summary.' });
+        return;
+      }
+
+      res.json({ executiveSummary: summary });
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // ------------------------------------------------------------------
+  // Frontend Static / Vite Dev Middleware
+  // ------------------------------------------------------------------
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      plugins: [
+        {
+          name: 'disable-hmr-ws-client',
+          enforce: 'post',
+          transform(code, id) {
+            if (id.includes('vite/dist/client/client.mjs')) {
+              return {
+                code: code.replace(
+                  'transport.connect(createHMRHandler(handleMessage));',
+                  '/* HMR WebSocket disabled in middleware mode */',
+                ),
+                map: null,
+              };
+            }
+            return null;
+          },
+        },
+      ],
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+        watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Cyrex workbench listening on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start Cyrex server:', err);
+  process.exit(1);
+});

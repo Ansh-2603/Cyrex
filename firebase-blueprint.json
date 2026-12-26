@@ -1,0 +1,315 @@
+{
+  "entities": {
+    "Engagement": {
+      "title": "Engagement",
+      "description": "Authorized penetration testing engagement project owned by a verified security researcher.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the engagement owner."
+        },
+        "projectName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120,
+          "description": "Short name of the penetration testing engagement."
+        },
+        "clientName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120,
+          "description": "Authorizing client or organization name."
+        },
+        "targetScope": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 500,
+          "description": "Authorized domains, CIDRs, URLs, or assets in scope."
+        },
+        "rulesOfEngagement": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 4000,
+          "description": "Testing windows, excluded systems, contact escalation, and permitted techniques."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Scoping", "Active", "Reporting", "Completed"],
+          "description": "Lifecycle status of the engagement. Completed is terminal."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-modified timestamp."
+        }
+      },
+      "required": ["ownerId", "projectName", "clientName", "targetScope", "rulesOfEngagement", "status", "createdAt", "updatedAt"]
+    },
+    "Finding": {
+      "title": "Finding",
+      "description": "Security vulnerability or observation recorded under an authorized engagement.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "engagementId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["Critical", "High", "Medium", "Low", "Info"]
+        },
+        "cvssScore": {
+          "type": "number"
+        },
+        "cweId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 32
+        },
+        "affectedAsset": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 250
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "remediation": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 4000
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Open", "Confirmed", "Remediated", "Accepted"]
+        },
+        "source": {
+          "type": "string",
+          "enum": ["Manual", "AI Analyzer", "Recon"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "engagementId", "title", "severity", "cvssScore", "cweId", "affectedAsset", "description", "remediation", "status", "source", "createdAt", "updatedAt"]
+    },
+    "ReconScan": {
+      "title": "ReconScan",
+      "description": "Passive reconnaissance and OSINT check result saved to an engagement.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "engagementId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "target": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 255
+        },
+        "scanType": {
+          "type": "string",
+          "enum": ["DNS & Headers", "Subdomain Intel", "TLS & Cert Check", "WHOIS & Tech"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Completed", "Failed"]
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2000
+        },
+        "resultCount": {
+          "type": "number"
+        },
+        "highlights": {
+          "type": "array",
+          "description": "Up to 15 concise summary observations from the passive check."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "engagementId", "target", "scanType", "status", "summary", "resultCount", "highlights", "createdAt"]
+    },
+    "ActivityLog": {
+      "title": "ActivityLog",
+      "description": "Immutable chronological event log displayed on the Dashboard Recent Activity feed.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "engagementId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "action": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "detail": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 300
+        },
+        "category": {
+          "type": "string",
+          "enum": ["engagement", "finding", "recon", "ai", "report"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "engagementId", "action", "detail", "category", "createdAt"]
+    },
+    "SavedPayload": {
+      "title": "SavedPayload",
+      "description": "Custom non-destructive verification probe saved by the researcher in Payload Toolkit.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "category": {
+          "type": "string",
+          "enum": ["XSS", "SQLi", "Command Injection", "SSRF", "Path Traversal", "Auth Bypass", "Custom"]
+        },
+        "payload": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "notes": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "name", "category", "payload", "notes", "createdAt"]
+    },
+    "Report": {
+      "title": "Report",
+      "description": "Saved penetration test report snapshot generated from an engagement.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "engagementId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "executiveSummary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8000
+        },
+        "findingCount": {
+          "type": "number"
+        },
+        "criticalHighCount": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "engagementId", "title", "executiveSummary", "findingCount", "criticalHighCount", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/engagements/{engagementId}": {
+      "schema": { "$ref": "#/entities/Engagement" },
+      "description": "Authorized pentest engagement projects scoped strictly to ownerId."
+    },
+    "/findings/{findingId}": {
+      "schema": { "$ref": "#/entities/Finding" },
+      "description": "Vulnerabilities linked to an existing engagement owned by the caller."
+    },
+    "/reconScans/{scanId}": {
+      "schema": { "$ref": "#/entities/ReconScan" },
+      "description": "Passive recon and OSINT scan summaries linked to an engagement."
+    },
+    "/activityLogs/{logId}": {
+      "schema": { "$ref": "#/entities/ActivityLog" },
+      "description": "Immutable activity audit feed for the signed-in researcher."
+    },
+    "/savedPayloads/{payloadId}": {
+      "schema": { "$ref": "#/entities/SavedPayload" },
+      "description": "Custom verification probes saved by the signed-in researcher."
+    },
+    "/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/Report" },
+      "description": "Saved engagement report snapshots."
+    }
+  }
+}
