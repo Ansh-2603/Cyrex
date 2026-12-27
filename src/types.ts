@@ -260,16 +260,27 @@ export interface ReconSslResult {
   checkedAt: string;
 }
 
-export interface AiAnalysisResult {
+export type AiAnalysisMode =
+  | 'Network Scan Triage'
+  | 'Web App / HTTP Analysis'
+  | 'Secure Code Review';
+
+export interface AiFindingItem {
   title: string;
   severity: SeverityLevel;
   cvssScore: number;
+  frameworkMapping: string;
   cweId: string;
-  summary: string;
-  impact: string;
+  affectedAsset: string;
+  technicalDescription: string;
   verificationSteps: string[];
   remediation: string;
   secureExample: string;
+}
+
+export interface AiAnalysisResult {
+  summary: string;
+  findings: AiFindingItem[];
 }
 
 export function formatRelativeTime(ts: TimestampLike | null | undefined): string {

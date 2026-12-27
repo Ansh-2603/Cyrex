@@ -24,7 +24,7 @@ function getGeminiClient(): GoogleGenAI {
   }
   return new GoogleGenAI({
     apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    httpOptions: { timeout: 45_000, headers: { 'User-Agent': 'aistudio-build' } },
   });
 }
 
@@ -632,9 +632,14 @@ const reconRequestSchema = z.object({
 });
 
 const analyzeRequestSchema = z.object({
-  input: z.string().min(10).max(16000),
-  contextType: z.enum(['Source Code', 'HTTP Request / Response', 'Configuration / IaC', 'Observation Note']),
+  input: z.string().min(10).max(60000),
+  mode: z.enum([
+    'Network Scan Triage',
+    'Web App / HTTP Analysis',
+    'Secure Code Review',
+  ]),
   engagementScope: z.string().max(500).optional(),
+  fileName: z.string().max(160).optional(),
 });
 
 const reportSummarySchema = z.object({
@@ -674,6 +679,12 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
       message: 'Gemini API quota reached. Please retry shortly or check your API plan in Settings > Secrets.',
     };
   }
+  if (raw.includes('503') || raw.includes('high demand') || raw.includes('UNAVAILABLE')) {
+    return {
+      status: 503,
+      message: 'Gemini is temporarily experiencing high demand. Please retry in a moment.',
+    };
+  }
   return {
     status: 500,
     message: `Analysis failed: ${raw.slice(0, 240)}`,
@@ -683,7 +694,7 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '100kb' }));
+  app.use(express.json({ limit: '200kb' }));
 
   // Basic security headers for API and app responses
   app.use((_req, res, next) => {
@@ -1078,54 +1089,96 @@ async function startServer() {
 
     const parsed = analyzeRequestSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Provide between 10 and 16,000 characters to analyze.' });
+      res.status(400).json({ error: 'Provide between 10 and 60,000 characters and a valid analysis mode.' });
       return;
     }
 
-    const { input, contextType, engagementScope } = parsed.data;
+    const { input, mode, engagementScope, fileName } = parsed.data;
+    const modeGuidance: Record<typeof mode, string> = {
+      'Network Scan Triage':
+        'Focus on open ports, exposed administrative services, outdated software banners, weak protocols, and attack surface reduction. Map each finding to MITRE ATT&CK (e.g., "MITRE ATT&CK T1046 — Network Service Discovery") or OWASP as appropriate.',
+      'Web App / HTTP Analysis':
+        'Focus on Nikto findings, HTTP response headers, cookies, auth/session exposure, CORS, reflected input, information leaks, and misconfigured endpoints. Map each finding to OWASP Top 10 (e.g., "OWASP A05:2021 — Security Misconfiguration").',
+      'Secure Code Review':
+        'Focus on injection flaws, broken access control, unsafe deserialization, hardcoded secrets, SSRF, XSS, path traversal, and insecure cryptography. Map each finding to OWASP Top 10 and cite the matching CWE ID.',
+    };
 
     try {
       const ai = getGeminiClient();
       const interaction = await ai.interactions.create({
         model: 'gemini-helium',
         store: false,
+        generation_config: { thinking_level: 'low' },
         system_instruction:
-          'You are Cyrex, a senior defensive application security reviewer assisting with authorized penetration testing. Analyze the provided artifact strictly from a defensive security assessment perspective: identify the highest-priority vulnerability or misconfiguration, estimate a realistic CVSS v3.1 base score, cite the relevant CWE ID, explain business impact, provide safe non-destructive verification guidance suitable for authorized testing, and give concrete remediation steps with a hardened code or configuration example. Never produce weaponized exploits or destructive payloads.',
-        input: `Artifact Type: ${contextType}\nAuthorized Scope Context: ${engagementScope || 'Authorized test environment'}\n\nArtifact Content:\n${input}`,
+          `You are Cyrex, a senior defensive application and infrastructure security engineer assisting with authorized penetration testing. Analysis mode: "${mode}". ${modeGuidance[mode]} Identify all distinct, evidence-grounded vulnerabilities or misconfigurations present in the input (typically 1 to 6 prioritized findings, ordered Critical to Info). Do not invent findings unsupported by the input. For each finding, provide an accurate Title, Severity, realistic estimated CVSS v3.1 base score (0.0–10.0), OWASP Top 10 or MITRE ATT&CK mapping, CWE ID, affected asset/endpoint/port when visible, clear Technical Description, 2 to 5 safe non-destructive Proof-of-Concept / Verification Steps suitable for authorized testing, concrete Remediation Guidance, and a concise hardened code or config snippet. Never generate destructive payloads or weaponized exploits.`,
+        input: `Analysis Mode: ${mode}\nSource File: ${fileName || 'Pasted input'}\nAuthorized Scope Context: ${engagementScope || 'Authorized test environment'}\n\nSubmitted Artifact:\n${input}`,
         response_format: {
           type: 'text',
           mime_type: 'application/json',
           schema: {
             type: 'object',
             properties: {
-              title: { type: 'string', description: 'Concise vulnerability title.' },
-              severity: {
+              summary: {
                 type: 'string',
-                enum: ['Critical', 'High', 'Medium', 'Low', 'Info'],
+                description: 'Brief 1 to 2 sentence triage overview of the submitted artifact.',
               },
-              cvssScore: { type: 'number', description: 'Estimated CVSS v3.1 base score between 0 and 10.' },
-              cweId: { type: 'string', description: 'Relevant CWE identifier such as CWE-89.' },
-              summary: { type: 'string', description: 'Clear explanation of the root cause.' },
-              impact: { type: 'string', description: 'Potential confidentiality, integrity, and availability impact.' },
-              verificationSteps: {
+              findings: {
                 type: 'array',
-                items: { type: 'string' },
-                description: '3 to 5 safe, non-destructive verification steps for authorized testing.',
+                items: {
+                  type: 'object',
+                  properties: {
+                    title: { type: 'string', description: 'Concise vulnerability title.' },
+                    severity: {
+                      type: 'string',
+                      enum: ['Critical', 'High', 'Medium', 'Low', 'Info'],
+                    },
+                    cvssScore: {
+                      type: 'number',
+                      description: 'Estimated CVSS v3.1 base score from 0.0 to 10.0.',
+                    },
+                    frameworkMapping: {
+                      type: 'string',
+                      description: 'OWASP Top 10 or MITRE ATT&CK mapping (e.g., OWASP A03:2021 — Injection).',
+                    },
+                    cweId: { type: 'string', description: 'Matching CWE identifier (e.g., CWE-89).' },
+                    affectedAsset: {
+                      type: 'string',
+                      description: 'Affected host, port, URL, endpoint, or file path referenced in the input.',
+                    },
+                    technicalDescription: {
+                      type: 'string',
+                      description: 'Clear explanation of root cause, evidence observed, and potential impact.',
+                    },
+                    verificationSteps: {
+                      type: 'array',
+                      items: { type: 'string' },
+                      description: '2 to 5 safe, non-destructive proof-of-concept / verification steps.',
+                    },
+                    remediation: {
+                      type: 'string',
+                      description: 'Actionable remediation guidance.',
+                    },
+                    secureExample: {
+                      type: 'string',
+                      description: 'Concise hardened code, header, or firewall configuration example.',
+                    },
+                  },
+                  required: [
+                    'title',
+                    'severity',
+                    'cvssScore',
+                    'frameworkMapping',
+                    'cweId',
+                    'affectedAsset',
+                    'technicalDescription',
+                    'verificationSteps',
+                    'remediation',
+                    'secureExample',
+                  ],
+                },
               },
-              remediation: { type: 'string', description: 'Concrete remediation guidance.' },
-              secureExample: { type: 'string', description: 'Hardened code or configuration snippet.' },
             },
-            required: [
-              'title',
-              'severity',
-              'cvssScore',
-              'cweId',
-              'summary',
-              'impact',
-              'verificationSteps',
-              'remediation',
-              'secureExample',
-            ],
+            required: ['summary', 'findings'],
           },
         },
       });
