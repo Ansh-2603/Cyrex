@@ -646,6 +646,8 @@ const reportSummarySchema = z.object({
   projectName: z.string().min(1).max(120),
   clientName: z.string().min(1).max(120),
   targetScope: z.string().min(1).max(500),
+  rulesOfEngagement: z.string().max(4000).optional(),
+  status: z.string().max(40).optional(),
   findings: z
     .array(
       z.object({
@@ -653,9 +655,21 @@ const reportSummarySchema = z.object({
         severity: z.enum(['Critical', 'High', 'Medium', 'Low', 'Info']),
         cvssScore: z.number().min(0).max(10),
         status: z.string().max(32),
+        cweId: z.string().max(32).optional(),
+        affectedAsset: z.string().max(250).optional(),
       }),
     )
     .max(100),
+  reconHighlights: z
+    .array(
+      z.object({
+        target: z.string().max(255),
+        scanType: z.string().max(64),
+        summary: z.string().max(500),
+      }),
+    )
+    .max(30)
+    .optional(),
   scanCount: z.number().min(0).max(500),
 });
 
@@ -1213,31 +1227,87 @@ async function startServer() {
       return;
     }
 
-    const { projectName, clientName, targetScope, findings, scanCount } = parsed.data;
+    const {
+      projectName,
+      clientName,
+      targetScope,
+      rulesOfEngagement,
+      status,
+      findings,
+      reconHighlights,
+      scanCount,
+    } = parsed.data;
     const findingsText =
       findings.length > 0
         ? findings
-            .map((f) => `- [${f.severity} / CVSS ${f.cvssScore}] ${f.title} (${f.status})`)
+            .map(
+              (f) =>
+                `- [${f.severity} / CVSS ${f.cvssScore.toFixed(1)}] ${f.title} (Status: ${f.status}${f.cweId ? `, ${f.cweId}` : ''}${f.affectedAsset ? `, Asset: ${f.affectedAsset}` : ''})`,
+            )
             .join('\n')
         : 'No vulnerabilities recorded yet.';
+    const reconText =
+      reconHighlights && reconHighlights.length > 0
+        ? reconHighlights
+            .map((r) => `- ${r.target} (${r.scanType}): ${r.summary}`)
+            .join('\n')
+        : `${scanCount} passive recon scan(s) saved.`;
 
     try {
       const ai = getGeminiClient();
       const interaction = await ai.interactions.create({
         model: 'gemini-helium',
         store: false,
+        generation_config: { thinking_level: 'low' },
         system_instruction:
-          'You are writing a concise, executive-ready penetration test summary for a CISO and engineering leadership. Write 2 to 3 crisp plain-text paragraphs covering engagement scope, overall risk posture grounded strictly in the listed findings, and prioritized remediation order. Do not invent findings or metrics not present in the input.',
-        input: `Engagement: ${projectName}\nClient: ${clientName}\nAuthorized Scope: ${targetScope}\nRecon Scans Completed: ${scanCount}\nRecorded Findings:\n${findingsText}`,
+          'You are writing a clear, non-technical executive summary and business risk overview for a penetration testing report addressed to executive leadership, board members, and non-technical stakeholders. Avoid dense exploit jargon; translate findings into business risk, operational impact, and clear remediation priority. Ground every statement strictly in the supplied engagement data — never invent findings, assets, or metrics.',
+        input: `Engagement: ${projectName}\nClient: ${clientName}\nStatus: ${status || 'Active'}\nAuthorized Scope: ${targetScope}\nRules of Engagement: ${rulesOfEngagement || 'Standard authorized testing scope.'}\nRecon Scans Completed: ${scanCount}\nRecon Highlights:\n${reconText}\n\nRecorded Findings:\n${findingsText}`,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              executiveSummary: {
+                type: 'string',
+                description:
+                  '2 to 3 concise, plain-language paragraphs summarizing what was assessed, the overall security posture, and key business takeaways.',
+              },
+              overallRiskRating: {
+                type: 'string',
+                enum: ['Critical', 'High', 'Medium', 'Low', 'Informational'],
+                description: 'Overall engagement risk level derived strictly from active findings.',
+              },
+              riskOverview: {
+                type: 'string',
+                description:
+                  '1 concise plain-English paragraph explaining business impact, likelihood context, and urgency behind the risk rating.',
+              },
+              topPriorities: {
+                type: 'array',
+                items: { type: 'string' },
+                description: '3 to 4 brief, non-technical action items ordered by urgency.',
+              },
+            },
+            required: ['executiveSummary', 'overallRiskRating', 'riskOverview', 'topPriorities'],
+          },
+        },
       });
 
-      const summary = interaction.output_text?.trim();
-      if (!summary) {
+      const rawText = interaction.output_text?.trim();
+      if (!rawText) {
         res.status(502).json({ error: 'The model returned an empty executive summary.' });
         return;
       }
 
-      res.json({ executiveSummary: summary });
+      const summaryData = JSON.parse(rawText) as {
+        executiveSummary: string;
+        overallRiskRating: string;
+        riskOverview: string;
+        topPriorities: string[];
+      };
+
+      res.json(summaryData);
     } catch (err) {
       const formatted = formatGeminiError(err);
       res.status(formatted.status).json({ error: formatted.message });

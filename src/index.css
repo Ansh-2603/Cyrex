@@ -60,21 +60,67 @@
   background: #334155;
 }
 
-/* Clean print stylesheet for engagement reports */
+/* Clean print-to-PDF stylesheet for penetration testing reports */
+@page {
+  size: letter;
+  margin: 0.55in 0.55in 0.6in 0.55in;
+}
+
 @media print {
+  * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
   aside,
-  header,
   .no-print {
     display: none !important;
   }
-  body,
-  html {
+
+  html,
+  body {
     background: #ffffff !important;
     color: #0f172a !important;
+    color-scheme: light !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    font-size: 10pt !important;
   }
+
+  .print-main {
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 100% !important;
+  }
+
   .print-surface {
     background: #ffffff !important;
     color: #0f172a !important;
-    border-color: #cbd5e1 !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    max-width: none !important;
+  }
+
+  .print-avoid-break {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  .print-break-before {
+    break-before: page !important;
+    page-break-before: always !important;
+  }
+
+  thead {
+    display: table-header-group;
+  }
+
+  tr {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
   }
 }

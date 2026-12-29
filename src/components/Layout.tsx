@@ -96,7 +96,7 @@ export const Layout: React.FC<LayoutProps> = ({
 
       {/* Left Collapsible Sidebar */}
       <aside
-        className={`fixed inset-y-0 left-0 z-50 flex flex-col border-r border-slate-800/90 bg-[#0d1320] transition-transform duration-200 lg:sticky lg:top-0 lg:h-screen lg:translate-x-0 ${
+        className={`no-print fixed inset-y-0 left-0 z-50 flex flex-col border-r border-slate-800/90 bg-[#0d1320] transition-transform duration-200 lg:sticky lg:top-0 lg:h-screen lg:translate-x-0 ${
           mobileOpen ? 'translate-x-0 w-64' : '-translate-x-full'
         } ${collapsed ? 'lg:w-[68px]' : 'lg:w-[244px]'}`}
       >
@@ -172,7 +172,7 @@ export const Layout: React.FC<LayoutProps> = ({
       {/* Main Column */}
       <div className="flex-1 flex flex-col min-w-0">
         {/* Top Header Bar */}
-        <header className="sticky top-0 z-30 h-14 border-b border-slate-800/90 bg-[#0a0e17]/95 backdrop-blur px-4 lg:px-6 flex items-center justify-between gap-4">
+        <header className="no-print sticky top-0 z-30 h-14 border-b border-slate-800/90 bg-[#0a0e17]/95 backdrop-blur px-4 lg:px-6 flex items-center justify-between gap-4">
           {/* Left: Mobile Trigger + Active Engagement Scope Selector */}
           <div className="flex items-center gap-3 min-w-0">
             <button
@@ -332,7 +332,7 @@ export const Layout: React.FC<LayoutProps> = ({
         </header>
 
         {/* Workspace Content */}
-        <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-6">
+        <main className="print-main flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-6">
           {children}
         </main>
       </div>
