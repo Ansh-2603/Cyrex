@@ -10,6 +10,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   ShieldCheck,
+  ShieldAlert,
   ChevronDown,
   LogOut,
   Menu,
@@ -42,6 +43,7 @@ const NAV_ITEMS: Array<{
   { id: 'recon', label: 'Recon & OSINT', icon: Radar },
   { id: 'analyzer', label: 'AI Vuln Analyzer', icon: Sparkles },
   { id: 'payloads', label: 'Payload Toolkit', icon: Wrench },
+  { id: 'intel', label: 'CVE & Threat Intel', icon: ShieldAlert },
   { id: 'reports', label: 'Reports', icon: FileText },
 ];
 

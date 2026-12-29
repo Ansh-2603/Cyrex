@@ -26,6 +26,7 @@ import { EngagementsView } from './components/views/EngagementsView';
 import { ReconView } from './components/views/ReconView';
 import { AiAnalyzerView } from './components/views/AiAnalyzerView';
 import { PayloadToolkitView } from './components/views/PayloadToolkitView';
+import { ThreatIntelView } from './components/views/ThreatIntelView';
 import { ReportsView } from './components/views/ReportsView';
 
 function sortByCreatedDesc<T extends { createdAt: TimestampLike | null }>(items: T[]): T[] {
@@ -255,6 +256,14 @@ function CyrexApp() {
 
       {activeTab === 'payloads' && (
         <PayloadToolkitView savedPayloads={savedPayloads} />
+      )}
+
+      {activeTab === 'intel' && (
+        <ThreatIntelView
+          activeEngagement={activeEngagement}
+          findings={findings}
+          onQuickCreateEngagement={handleQuickCreateEngagement}
+        />
       )}
 
       {activeTab === 'reports' && (

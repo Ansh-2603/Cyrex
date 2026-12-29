@@ -722,6 +722,492 @@ async function startServer() {
   });
 
   // ------------------------------------------------------------------
+  // CVE & Threat Intel — NIST NVD v2.0 + CISA KEV (In-Memory Cached)
+  // ------------------------------------------------------------------
+  const NVD_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
+  const KEV_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+  const NVD_CACHE_MAX_ENTRIES = 100;
+  const NVD_BASE_URL = 'https://services.nvd.nist.gov/rest/json/cves/2.0';
+  const CISA_KEV_URL =
+    'https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json';
+  const CVE_ID_PATTERN = /^CVE-\d{4}-\d{4,}$/i;
+
+  interface CachedKevVulnerability {
+    cveID: string;
+    vendorProject: string;
+    product: string;
+    vulnerabilityName: string;
+    dateAdded: string;
+    shortDescription: string;
+    requiredAction: string;
+    dueDate: string;
+    knownRansomwareCampaignUse: string;
+    notes: string;
+    cwes: string[];
+  }
+
+  interface KevCacheRecord {
+    fetchedAt: number;
+    expiresAt: number;
+    catalogVersion: string;
+    dateReleased: string;
+    entries: CachedKevVulnerability[];
+    byCve: Map<string, CachedKevVulnerability>;
+  }
+
+  interface ParsedCveResult {
+    id: string;
+    published: string | null;
+    lastModified: string | null;
+    description: string;
+    cvssScore: number | null;
+    cvssVersion: string | null;
+    cvssVector: string | null;
+    severity: 'Critical' | 'High' | 'Medium' | 'Low' | 'Info';
+    cweIds: string[];
+    references: Array<{ url: string; source: string; tags: string[] }>;
+    kev: CachedKevVulnerability | null;
+  }
+
+  const nvdSearchCache = new Map<
+    string,
+    { cachedAt: number; expiresAt: number; totalResults: number; mode: 'cveId' | 'keyword'; results: Omit<ParsedCveResult, 'kev'>[] }
+  >();
+  let kevCache: KevCacheRecord | null = null;
+  let kevInFlight: Promise<KevCacheRecord> | null = null;
+
+  function sanitizeHttpUrl(raw: unknown): string | null {
+    if (typeof raw !== 'string') return null;
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.toString();
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  function normalizeNvdSeverity(
+    rawSeverity: unknown,
+    score: number | null,
+  ): 'Critical' | 'High' | 'Medium' | 'Low' | 'Info' {
+    const upper = typeof rawSeverity === 'string' ? rawSeverity.toUpperCase() : '';
+    if (upper === 'CRITICAL') return 'Critical';
+    if (upper === 'HIGH') return 'High';
+    if (upper === 'MEDIUM') return 'Medium';
+    if (upper === 'LOW') return 'Low';
+    if (upper === 'NONE') return 'Info';
+    if (score !== null) {
+      if (score >= 9.0) return 'Critical';
+      if (score >= 7.0) return 'High';
+      if (score >= 4.0) return 'Medium';
+      if (score > 0) return 'Low';
+    }
+    return 'Info';
+  }
+
+  async function fetchCisaKevCatalog(forceRefresh = false): Promise<KevCacheRecord> {
+    const now = Date.now();
+    if (!forceRefresh && kevCache && now < kevCache.expiresAt) {
+      return kevCache;
+    }
+    if (kevInFlight) return kevInFlight;
+
+    kevInFlight = (async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 14_000);
+      try {
+        const res = await fetch(CISA_KEV_URL, {
+          signal: controller.signal,
+          headers: {
+            Accept: 'application/json',
+            'User-Agent': 'Cyrex-Workbench/1.0 (Authorized Security Research)',
+          },
+        });
+        if (!res.ok) {
+          throw new Error(`CISA KEV feed returned HTTP ${res.status}`);
+        }
+        const raw = (await res.json()) as {
+          catalogVersion?: string;
+          dateReleased?: string;
+          vulnerabilities?: Array<Record<string, unknown>>;
+        };
+        const list = Array.isArray(raw.vulnerabilities) ? raw.vulnerabilities : [];
+        const entries: CachedKevVulnerability[] = [];
+        const byCve = new Map<string, CachedKevVulnerability>();
+
+        for (const item of list) {
+          const cveID = typeof item.cveID === 'string' ? item.cveID.trim().toUpperCase() : '';
+          if (!cveID) continue;
+          const entry: CachedKevVulnerability = {
+            cveID,
+            vendorProject: typeof item.vendorProject === 'string' ? item.vendorProject : 'Unknown',
+            product: typeof item.product === 'string' ? item.product : 'Unknown',
+            vulnerabilityName:
+              typeof item.vulnerabilityName === 'string' ? item.vulnerabilityName : cveID,
+            dateAdded: typeof item.dateAdded === 'string' ? item.dateAdded : '',
+            shortDescription:
+              typeof item.shortDescription === 'string' ? item.shortDescription : '',
+            requiredAction: typeof item.requiredAction === 'string' ? item.requiredAction : '',
+            dueDate: typeof item.dueDate === 'string' ? item.dueDate : '',
+            knownRansomwareCampaignUse:
+              typeof item.knownRansomwareCampaignUse === 'string'
+                ? item.knownRansomwareCampaignUse
+                : 'Unknown',
+            notes: typeof item.notes === 'string' ? item.notes : '',
+            cwes: Array.isArray(item.cwes)
+              ? item.cwes.filter((c): c is string => typeof c === 'string')
+              : [],
+          };
+          entries.push(entry);
+          byCve.set(cveID, entry);
+        }
+
+        entries.sort((a, b) => b.dateAdded.localeCompare(a.dateAdded));
+        const record: KevCacheRecord = {
+          fetchedAt: Date.now(),
+          expiresAt: Date.now() + KEV_CACHE_TTL_MS,
+          catalogVersion: raw.catalogVersion || 'unknown',
+          dateReleased: raw.dateReleased || '',
+          entries,
+          byCve,
+        };
+        kevCache = record;
+        return record;
+      } finally {
+        clearTimeout(timer);
+        kevInFlight = null;
+      }
+    })();
+
+    return kevInFlight;
+  }
+
+  function extractNvdItem(vuln: Record<string, unknown>): Omit<ParsedCveResult, 'kev'> | null {
+    const cve = vuln.cve as Record<string, unknown> | undefined;
+    if (!cve || typeof cve.id !== 'string') return null;
+
+    const descriptions = Array.isArray(cve.descriptions)
+      ? (cve.descriptions as Array<{ lang?: string; value?: string }>)
+      : [];
+    const englishDesc =
+      descriptions.find((d) => d.lang === 'en' && typeof d.value === 'string')?.value ||
+      descriptions.find((d) => typeof d.value === 'string')?.value ||
+      'No description available from NIST NVD.';
+
+    const metrics = (cve.metrics as Record<string, Array<Record<string, unknown>>>) || {};
+    let cvssScore: number | null = null;
+    let cvssVersion: string | null = null;
+    let cvssVector: string | null = null;
+    let rawSeverity: unknown = undefined;
+
+    const pickMetric = (key: string, label: string) => {
+      const arr = metrics[key];
+      if (!Array.isArray(arr) || arr.length === 0) return false;
+      const primary = arr.find((m) => m.type === 'Primary') || arr[0];
+      const data = primary?.cvssData as Record<string, unknown> | undefined;
+      if (!data || typeof data.baseScore !== 'number') return false;
+      cvssScore = data.baseScore;
+      cvssVersion = label;
+      cvssVector = typeof data.vectorString === 'string' ? data.vectorString : null;
+      rawSeverity = data.baseSeverity ?? primary?.baseSeverity;
+      return true;
+    };
+
+    if (!pickMetric('cvssMetricV31', '3.1')) {
+      if (!pickMetric('cvssMetricV30', '3.0')) {
+        pickMetric('cvssMetricV2', '2.0');
+      }
+    }
+
+    const cweSet = new Set<string>();
+    const weaknesses = Array.isArray(cve.weaknesses)
+      ? (cve.weaknesses as Array<{ description?: Array<{ value?: string }> }>)
+      : [];
+    for (const w of weaknesses) {
+      for (const d of w.description || []) {
+        if (typeof d.value === 'string' && /^CWE-\d+$/i.test(d.value.trim())) {
+          cweSet.add(d.value.trim().toUpperCase());
+        }
+      }
+    }
+
+    const references: Array<{ url: string; source: string; tags: string[] }> = [];
+    const rawRefs = Array.isArray(cve.references)
+      ? (cve.references as Array<{ url?: string; source?: string; tags?: string[] }>)
+      : [];
+    const seenUrls = new Set<string>();
+    for (const ref of rawRefs) {
+      const safeUrl = sanitizeHttpUrl(ref.url);
+      if (!safeUrl || seenUrls.has(safeUrl)) continue;
+      seenUrls.add(safeUrl);
+      references.push({
+        url: safeUrl,
+        source: typeof ref.source === 'string' ? ref.source : 'Reference',
+        tags: Array.isArray(ref.tags)
+          ? ref.tags.filter((t): t is string => typeof t === 'string').slice(0, 4)
+          : [],
+      });
+      if (references.length >= 10) break;
+    }
+
+    return {
+      id: cve.id.toUpperCase(),
+      published: typeof cve.published === 'string' ? cve.published : null,
+      lastModified: typeof cve.lastModified === 'string' ? cve.lastModified : null,
+      description: englishDesc.trim(),
+      cvssScore,
+      cvssVersion,
+      cvssVector,
+      severity: normalizeNvdSeverity(rawSeverity, cvssScore),
+      cweIds: Array.from(cweSet).slice(0, 6),
+      references,
+    };
+  }
+
+  const cveQuerySchema = z.object({
+    query: z.string().trim().min(2, 'Enter at least 2 characters or a CVE ID.').max(120),
+  });
+
+  app.get('/api/intel/kev', async (req: Request, res: Response) => {
+    const clientIp = req.ip || 'unknown';
+    if (!checkRateLimit(`intel-kev:${clientIp}`, 30, 60_000)) {
+      res.status(429).json({ error: 'Rate limit exceeded. Please wait before refreshing CISA KEV.' });
+      return;
+    }
+
+    const q = typeof req.query.query === 'string' ? req.query.query.trim().toLowerCase() : '';
+    const ransomwareOnly = req.query.ransomware === 'true';
+    const refresh = req.query.refresh === 'true';
+    const rawLimit = Number(req.query.limit);
+    const maxItems = Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(200, Math.floor(rawLimit)))
+      : 60;
+
+    const wasCached = Boolean(kevCache && Date.now() < kevCache.expiresAt && !refresh);
+
+    try {
+      const catalog = await fetchCisaKevCatalog(refresh);
+      let filtered = catalog.entries;
+      if (ransomwareOnly) {
+        filtered = filtered.filter(
+          (e) => e.knownRansomwareCampaignUse.toLowerCase() === 'known',
+        );
+      }
+      if (q) {
+        filtered = filtered.filter(
+          (e) =>
+            e.cveID.toLowerCase().includes(q) ||
+            e.vendorProject.toLowerCase().includes(q) ||
+            e.product.toLowerCase().includes(q) ||
+            e.vulnerabilityName.toLowerCase().includes(q) ||
+            e.shortDescription.toLowerCase().includes(q),
+        );
+      }
+
+      res.json({
+        catalogVersion: catalog.catalogVersion,
+        dateReleased: catalog.dateReleased,
+        totalCount: catalog.entries.length,
+        matchedCount: filtered.length,
+        cached: wasCached,
+        cachedAt: new Date(catalog.fetchedAt).toISOString(),
+        vulnerabilities: filtered.slice(0, maxItems),
+      });
+    } catch (err) {
+      if (kevCache) {
+        res.json({
+          catalogVersion: kevCache.catalogVersion,
+          dateReleased: kevCache.dateReleased,
+          totalCount: kevCache.entries.length,
+          matchedCount: kevCache.entries.length,
+          cached: true,
+          stale: true,
+          cachedAt: new Date(kevCache.fetchedAt).toISOString(),
+          vulnerabilities: kevCache.entries.slice(0, maxItems),
+        });
+        return;
+      }
+      res.status(502).json({
+        error:
+          err instanceof Error
+            ? `Failed to fetch CISA KEV catalog: ${err.message}`
+            : 'Unable to reach CISA KEV feed.',
+      });
+    }
+  });
+
+  app.get('/api/intel/cve', async (req: Request, res: Response) => {
+    const clientIp = req.ip || 'unknown';
+    if (!checkRateLimit(`intel-cve:${clientIp}`, 25, 60_000)) {
+      res.status(429).json({
+        error: 'Rate limit exceeded. Please wait a minute before running more CVE lookups.',
+      });
+      return;
+    }
+
+    const parsed = cveQuerySchema.safeParse({ query: req.query.query });
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Provide a valid CVE ID or software keyword.',
+      });
+      return;
+    }
+
+    const rawQuery = parsed.data.query;
+    const isCveId = CVE_ID_PATTERN.test(rawQuery);
+    const cacheKey = `${isCveId ? 'id' : 'kw'}:${rawQuery.toUpperCase()}`;
+
+    // Best-effort CISA KEV catalog sync (never blocks NVD results if CISA temporarily fails)
+    let kevCatalog: KevCacheRecord | null = null;
+    try {
+      kevCatalog = await fetchCisaKevCatalog(false);
+    } catch {
+      kevCatalog = kevCache;
+    }
+
+    const now = Date.now();
+    const cachedEntry = nvdSearchCache.get(cacheKey);
+    if (cachedEntry && now < cachedEntry.expiresAt) {
+      const enriched: ParsedCveResult[] = cachedEntry.results.map((item) => ({
+        ...item,
+        kev: kevCatalog?.byCve.get(item.id) || null,
+      }));
+      res.json({
+        query: rawQuery,
+        mode: cachedEntry.mode,
+        totalResults: cachedEntry.totalResults,
+        cached: true,
+        cachedAt: new Date(cachedEntry.cachedAt).toISOString(),
+        kevCatalogSynced: Boolean(kevCatalog),
+        kevCatalogCount: kevCatalog?.entries.length || 0,
+        results: enriched,
+      });
+      return;
+    }
+
+    const url = new URL(NVD_BASE_URL);
+    if (isCveId) {
+      url.searchParams.set('cveId', rawQuery.toUpperCase());
+    } else {
+      url.searchParams.set('keywordSearch', rawQuery);
+      url.searchParams.set('resultsPerPage', '20');
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 14_000);
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      'User-Agent': 'Cyrex-Workbench/1.0 (Authorized Security Research)',
+    };
+    if (process.env.NVD_API_KEY) {
+      headers.apiKey = process.env.NVD_API_KEY;
+    }
+
+    try {
+      const nvdRes = await fetch(url.toString(), { signal: controller.signal, headers });
+      if (nvdRes.status === 404 && isCveId) {
+        nvdSearchCache.set(cacheKey, {
+          cachedAt: now,
+          expiresAt: now + NVD_CACHE_TTL_MS,
+          totalResults: 0,
+          mode: 'cveId',
+          results: [],
+        });
+        res.json({
+          query: rawQuery,
+          mode: 'cveId',
+          totalResults: 0,
+          cached: false,
+          cachedAt: new Date(now).toISOString(),
+          kevCatalogSynced: Boolean(kevCatalog),
+          kevCatalogCount: kevCatalog?.entries.length || 0,
+          results: [],
+        });
+        return;
+      }
+      if (nvdRes.status === 403 || nvdRes.status === 429) {
+        res.status(429).json({
+          error:
+            'NIST NVD API rate limit reached. Results are cached for 15 minutes — please retry in a moment.',
+        });
+        return;
+      }
+      if (!nvdRes.ok) {
+        res.status(502).json({
+          error: `NIST NVD API returned HTTP ${nvdRes.status}. Please try again shortly.`,
+        });
+        return;
+      }
+
+      const data = (await nvdRes.json()) as {
+        totalResults?: number;
+        vulnerabilities?: Array<Record<string, unknown>>;
+      };
+      const rawVulns = Array.isArray(data.vulnerabilities) ? data.vulnerabilities : [];
+      const parsedItems = rawVulns
+        .map((v) => extractNvdItem(v))
+        .filter((item): item is Omit<ParsedCveResult, 'kev'> => item !== null);
+
+      // Sort: CISA KEV first, then CVSS score descending, then published date descending
+      parsedItems.sort((a, b) => {
+        const aKev = kevCatalog?.byCve.has(a.id) ? 1 : 0;
+        const bKev = kevCatalog?.byCve.has(b.id) ? 1 : 0;
+        if (bKev !== aKev) return bKev - aKev;
+        const aScore = a.cvssScore ?? -1;
+        const bScore = b.cvssScore ?? -1;
+        if (bScore !== aScore) return bScore - aScore;
+        return (b.published || '').localeCompare(a.published || '');
+      });
+
+      if (nvdSearchCache.size >= NVD_CACHE_MAX_ENTRIES) {
+        const oldestKey = nvdSearchCache.keys().next().value;
+        if (oldestKey) nvdSearchCache.delete(oldestKey);
+      }
+      nvdSearchCache.set(cacheKey, {
+        cachedAt: now,
+        expiresAt: now + NVD_CACHE_TTL_MS,
+        totalResults: typeof data.totalResults === 'number' ? data.totalResults : parsedItems.length,
+        mode: isCveId ? 'cveId' : 'keyword',
+        results: parsedItems,
+      });
+
+      const enriched: ParsedCveResult[] = parsedItems.map((item) => ({
+        ...item,
+        kev: kevCatalog?.byCve.get(item.id) || null,
+      }));
+
+      res.json({
+        query: rawQuery,
+        mode: isCveId ? 'cveId' : 'keyword',
+        totalResults: typeof data.totalResults === 'number' ? data.totalResults : parsedItems.length,
+        cached: false,
+        cachedAt: new Date(now).toISOString(),
+        kevCatalogSynced: Boolean(kevCatalog),
+        kevCatalogCount: kevCatalog?.entries.length || 0,
+        results: enriched,
+      });
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        res.status(504).json({
+          error: 'NIST NVD API timed out. Try a more specific CVE ID or keyword.',
+        });
+        return;
+      }
+      res.status(502).json({
+        error:
+          err instanceof Error
+            ? `Failed to query NIST NVD API: ${err.message}`
+            : 'Unable to reach NIST NVD API.',
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  // ------------------------------------------------------------------
   // 1. POST /api/recon/headers — HTTP Security Headers & Grade
   // ------------------------------------------------------------------
   app.post('/api/recon/headers', async (req: Request, res: Response) => {

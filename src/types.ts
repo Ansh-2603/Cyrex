@@ -19,6 +19,7 @@ export type NavTab =
   | 'recon'
   | 'analyzer'
   | 'payloads'
+  | 'intel'
   | 'reports';
 
 // Synced verbatim with firebase-blueprint.json constraints
@@ -281,6 +282,62 @@ export interface AiFindingItem {
 export interface AiAnalysisResult {
   summary: string;
   findings: AiFindingItem[];
+}
+
+export interface CveReference {
+  url: string;
+  source: string;
+  tags: string[];
+}
+
+export interface CisaKevEntry {
+  cveID: string;
+  vendorProject: string;
+  product: string;
+  vulnerabilityName: string;
+  dateAdded: string;
+  shortDescription: string;
+  requiredAction: string;
+  dueDate: string;
+  knownRansomwareCampaignUse: string;
+  notes: string;
+  cwes: string[];
+}
+
+export interface CveIntelItem {
+  id: string;
+  published: string | null;
+  lastModified: string | null;
+  description: string;
+  cvssScore: number | null;
+  cvssVersion: string | null;
+  cvssVector: string | null;
+  severity: SeverityLevel;
+  cweIds: string[];
+  references: CveReference[];
+  kev: CisaKevEntry | null;
+}
+
+export interface CveSearchResponse {
+  query: string;
+  mode: 'cveId' | 'keyword';
+  totalResults: number;
+  cached: boolean;
+  cachedAt: string;
+  kevCatalogSynced: boolean;
+  kevCatalogCount: number;
+  results: CveIntelItem[];
+}
+
+export interface KevFeedResponse {
+  catalogVersion: string;
+  dateReleased: string;
+  totalCount: number;
+  matchedCount: number;
+  cached: boolean;
+  stale?: boolean;
+  cachedAt: string;
+  vulnerabilities: CisaKevEntry[];
 }
 
 export function formatRelativeTime(ts: TimestampLike | null | undefined): string {
