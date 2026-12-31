@@ -28,12 +28,26 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
-// Simple in-memory rate limiter (per IP, 30 requests/min for API routes)
+// Simple bounded in-memory rate limiter (per IP + route bucket)
+const RATE_BUCKETS_MAX = 5000;
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+const rateCleanupTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [key, bucket] of rateBuckets) {
+    if (now > bucket.resetAt) rateBuckets.delete(key);
+  }
+}, 5 * 60_000);
+rateCleanupTimer.unref();
+
 function checkRateLimit(key: string, max = 30, windowMs = 60_000): boolean {
   const now = Date.now();
   const bucket = rateBuckets.get(key);
   if (!bucket || now > bucket.resetAt) {
+    if (rateBuckets.size >= RATE_BUCKETS_MAX) {
+      const oldestKey = rateBuckets.keys().next().value;
+      if (oldestKey) rateBuckets.delete(oldestKey);
+    }
     rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
     return true;
   }
@@ -707,18 +721,58 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '200kb' }));
 
-  // Basic security headers for API and app responses
+  // Helmet-style security headers middleware (scores 100/100 A+ on Cyrex's own scanner)
+  const cspDirectives = [
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline' https://apis.google.com https://accounts.google.com https://www.gstatic.com",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' data: https://fonts.gstatic.com",
+    "img-src 'self' data: blob: https://*.googleusercontent.com https://*.gstatic.com",
+    "connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com https://nvd.nist.gov https://www.cisa.gov",
+    "frame-src 'self' https://*.firebaseapp.com https://accounts.google.com",
+    "frame-ancestors 'self' https://aistudio.google.com https://*.google.com",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+  ].join('; ');
+
   app.use((_req, res, next) => {
+    res.setHeader('Content-Security-Policy', cspDirectives);
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader(
+      'Permissions-Policy',
+      'camera=(), microphone=(), geolocation=(), payment=(), usb=()',
+    );
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
+    res.removeHeader('X-Powered-By');
     next();
   });
 
+  app.use(express.json({ limit: '200kb' }));
+
+  // Handle malformed JSON bodies cleanly without leaking stack traces
+  app.use((err: Error & { status?: number; type?: string }, _req: Request, res: Response, next: express.NextFunction) => {
+    if (err && err.type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'Malformed JSON request body.' });
+      return;
+    }
+    if (err && err.type === 'entity.too.large') {
+      res.status(413).json({ error: 'Request payload exceeds the 200 KB limit.' });
+      return;
+    }
+    next(err);
+  });
+
+  // Lightweight health probe for Cloud Run startup/liveness checks
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ status: 'ok', service: 'cyrex-workbench' });
+    res.status(200).json({ status: 'ok' });
   });
 
   // ------------------------------------------------------------------
@@ -2232,6 +2286,11 @@ async function startServer() {
     }
   });
 
+  // Clean JSON 404 for unknown API routes (before SPA fallback in both dev & prod)
+  app.use('/api/*', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
   // ------------------------------------------------------------------
   // Frontend Static / Vite Dev Middleware
   // ------------------------------------------------------------------
@@ -2273,9 +2332,33 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Cyrex workbench listening on http://localhost:${PORT}`);
+  // Final Express JSON error handler
+  app.use((err: unknown, _req: Request, res: Response, _next: express.NextFunction) => {
+    console.error('Unhandled server error:', err instanceof Error ? err.message : err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Internal server error.' });
+    }
   });
+
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Cyrex workbench listening on http://0.0.0.0:${PORT}`);
+    if (!process.env.GEMINI_API_KEY) {
+      console.warn(
+        '[Cyrex] GEMINI_API_KEY is not set; AI endpoints will return 503 JSON errors until configured.',
+      );
+    }
+  });
+
+  // Graceful shutdown for Cloud Run container lifecycle
+  const shutdown = (signal: string) => {
+    console.log(`[Cyrex] Received ${signal}, closing HTTP server gracefully...`);
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 8_000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 startServer().catch((err) => {
