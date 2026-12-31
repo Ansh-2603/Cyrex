@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Sparkles,
   Loader2,
@@ -17,6 +17,7 @@ import {
   AiAnalysisMode,
   AiAnalysisResult,
   AiFindingItem,
+  AnalyzerPrefill,
   Engagement,
   Finding,
   FindingStatus,
@@ -29,6 +30,8 @@ interface AiAnalyzerViewProps {
   activeEngagement: Engagement | null;
   findings: Finding[];
   onQuickCreateEngagement: () => void;
+  prefill?: AnalyzerPrefill | null;
+  onClearPrefill?: () => void;
 }
 
 const ANALYSIS_MODES: AiAnalysisMode[] = [
@@ -93,6 +96,8 @@ export const AiAnalyzerView: React.FC<AiAnalyzerViewProps> = ({
   activeEngagement,
   findings,
   onQuickCreateEngagement,
+  prefill,
+  onClearPrefill,
 }) => {
   const [mode, setMode] = useState<AiAnalysisMode>('Network Scan Triage');
   const [input, setInput] = useState('');
@@ -110,6 +115,21 @@ export const AiAnalyzerView: React.FC<AiAnalyzerViewProps> = ({
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!prefill) return;
+    setMode(prefill.mode);
+    const trimmed = prefill.input.slice(0, MAX_INPUT_CHARS);
+    setInput(trimmed);
+    setTruncatedNotice(prefill.input.length > MAX_INPUT_CHARS);
+    setUploadedFileName(prefill.fileName || 'repeater-exchange.txt');
+    setError(null);
+    setAnalysis(null);
+    setExpandedCards({});
+    setLoggedIndices({});
+    setSavedMsg('Loaded HTTP request/response from HTTP Repeater. Click Analyze to scan for flaws.');
+    onClearPrefill?.();
+  }, [prefill, onClearPrefill]);
 
   // Manual finding toggle
   const [showManualForm, setShowManualForm] = useState(false);

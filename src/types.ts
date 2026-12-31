@@ -17,6 +17,7 @@ export type NavTab =
   | 'dashboard'
   | 'engagements'
   | 'recon'
+  | 'repeater'
   | 'analyzer'
   | 'payloads'
   | 'intel'
@@ -338,6 +339,51 @@ export interface KevFeedResponse {
   stale?: boolean;
   cachedAt: string;
   vulnerabilities: CisaKevEntry[];
+}
+
+export type RepeaterMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'OPTIONS';
+
+export interface RepeaterHeaderRow {
+  id: string;
+  key: string;
+  value: string;
+  enabled: boolean;
+}
+
+export interface RepeaterResponse {
+  status: number;
+  statusText: string;
+  httpVersion: string;
+  latencyMs: number;
+  sizeBytes: number;
+  headers: Record<string, string>;
+  rawHeaders: string;
+  body: string;
+  rawBody: string;
+  contentType: string;
+  isJson: boolean;
+  truncated: boolean;
+  resolvedIp: string;
+  targetUrl: string;
+  redirectLocation: string | null;
+  timestamp: string;
+}
+
+export interface RepeaterHistoryEntry {
+  id: string;
+  method: RepeaterMethod;
+  url: string;
+  headers: RepeaterHeaderRow[];
+  body: string;
+  response: RepeaterResponse;
+  sentAt: string;
+}
+
+export interface AnalyzerPrefill {
+  mode: AiAnalysisMode;
+  input: string;
+  fileName?: string;
+  nonce: number;
 }
 
 export function formatRelativeTime(ts: TimestampLike | null | undefined): string {

@@ -10,6 +10,7 @@ import {
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
 import {
   ActivityLog,
+  AnalyzerPrefill,
   Engagement,
   Finding,
   NavTab,
@@ -24,10 +25,12 @@ import { Layout } from './components/Layout';
 import { DashboardView } from './components/views/DashboardView';
 import { EngagementsView } from './components/views/EngagementsView';
 import { ReconView } from './components/views/ReconView';
+import { HttpRepeaterView } from './components/views/HttpRepeaterView';
 import { AiAnalyzerView } from './components/views/AiAnalyzerView';
 import { PayloadToolkitView } from './components/views/PayloadToolkitView';
 import { ThreatIntelView } from './components/views/ThreatIntelView';
 import { ReportsView } from './components/views/ReportsView';
+import { AiCopilotDrawer } from './components/AiCopilotDrawer';
 
 function sortByCreatedDesc<T extends { createdAt: TimestampLike | null }>(items: T[]): T[] {
   return [...items].sort((a, b) => {
@@ -51,6 +54,7 @@ function CyrexApp() {
   const [reports, setReports] = useState<ReportRecord[]>([]);
   const [loadingData, setLoadingData] = useState(true);
   const [selectedEngagementId, setSelectedEngagementId] = useState<string | null>(null);
+  const [analyzerPrefill, setAnalyzerPrefill] = useState<AnalyzerPrefill | null>(null);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (firebaseUser) => {
@@ -246,11 +250,23 @@ function CyrexApp() {
         />
       )}
 
+      {activeTab === 'repeater' && (
+        <HttpRepeaterView
+          activeEngagement={activeEngagement}
+          onSendToAnalyzer={(prefill) => {
+            setAnalyzerPrefill(prefill);
+            setActiveTab('analyzer');
+          }}
+        />
+      )}
+
       {activeTab === 'analyzer' && (
         <AiAnalyzerView
           activeEngagement={activeEngagement}
           findings={findings}
           onQuickCreateEngagement={handleQuickCreateEngagement}
+          prefill={analyzerPrefill}
+          onClearPrefill={() => setAnalyzerPrefill(null)}
         />
       )}
 
@@ -276,6 +292,12 @@ function CyrexApp() {
           onSelectEngagement={setSelectedEngagementId}
         />
       )}
+
+      <AiCopilotDrawer
+        activeEngagement={activeEngagement}
+        findings={findings}
+        reconScans={reconScans}
+      />
     </Layout>
   );
 }

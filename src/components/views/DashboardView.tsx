@@ -17,6 +17,8 @@ import {
   Briefcase,
   AlertTriangle,
   Database,
+  LayoutGrid,
+  Network,
 } from 'lucide-react';
 import {
   ActivityLog,
@@ -27,6 +29,7 @@ import {
   formatRelativeTime,
 } from '../../types';
 import { loadSampleEngagement } from '../../lib/firestore';
+import { AttackSurfaceMap } from '../AttackSurfaceMap';
 
 interface DashboardViewProps {
   engagements: Engagement[];
@@ -59,6 +62,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onQuickCreateEngagement,
   onSelectEngagement,
 }) => {
+  const [dashboardTab, setDashboardTab] = useState<'overview' | 'map'>('overview');
   const [seeding, setSeeding] = useState(false);
   const [seedError, setSeedError] = useState<string | null>(null);
 
@@ -151,6 +155,52 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
       )}
 
+      {/* Dashboard View Tabs */}
+      <div className="flex items-center gap-1 border-b border-slate-800">
+        <button
+          type="button"
+          onClick={() => setDashboardTab('overview')}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold border-b-2 transition-colors cursor-pointer ${
+            dashboardTab === 'overview'
+              ? 'border-emerald-500 text-emerald-400'
+              : 'border-transparent text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          <LayoutGrid className="h-3.5 w-3.5" />
+          Overview
+        </button>
+        <button
+          type="button"
+          onClick={() => setDashboardTab('map')}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold border-b-2 transition-colors cursor-pointer ${
+            dashboardTab === 'map'
+              ? 'border-emerald-500 text-emerald-400'
+              : 'border-transparent text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          <Network className="h-3.5 w-3.5" />
+          Attack Surface Map
+          {activeEngagement && (
+            <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+              (
+              {reconScans.filter((s) => s.engagementId === activeEngagement.id).length +
+                findings.filter((f) => f.engagementId === activeEngagement.id).length}
+              )
+            </span>
+          )}
+        </button>
+      </div>
+
+      {dashboardTab === 'map' ? (
+        <AttackSurfaceMap
+          engagement={activeEngagement}
+          reconScans={reconScans}
+          findings={findings}
+          onNavigate={onNavigate}
+          onQuickCreateEngagement={onQuickCreateEngagement}
+        />
+      ) : (
+        <>
       {/* 4 KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <div className="rounded-lg border border-slate-800 bg-[#0f1623] p-5 flex flex-col justify-between">
@@ -390,6 +440,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </p>
         </button>
       </div>
+        </>
+      )}
     </div>
   );
 };

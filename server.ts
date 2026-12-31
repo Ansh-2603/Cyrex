@@ -722,6 +722,281 @@ async function startServer() {
   });
 
   // ------------------------------------------------------------------
+  // HTTP Repeater Proxy — POST /api/repeater/send (SSRF-Hardened)
+  // ------------------------------------------------------------------
+  const REPEATER_TIMEOUT_MS = 10_000;
+  const REPEATER_MAX_RESPONSE_BYTES = 512 * 1024; // 512 KB
+  const BLOCKED_REQUEST_HEADERS = new Set([
+    'host',
+    'content-length',
+    'transfer-encoding',
+    'connection',
+    'keep-alive',
+    'upgrade',
+    'proxy-authorization',
+    'proxy-connection',
+    'te',
+    'trailer',
+  ]);
+  const HEADER_NAME_REGEX = /^[a-zA-Z0-9-]+$/;
+
+  const repeaterRequestSchema = z.object({
+    method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']),
+    url: z.string().trim().min(1, 'Provide a target URL.').max(2048),
+    headers: z
+      .array(
+        z.object({
+          key: z.string().max(128),
+          value: z.string().max(4096),
+        }),
+      )
+      .max(40)
+      .optional(),
+    body: z.string().max(120_000).optional(),
+  });
+
+  function sendPinnedHttpRequest(opts: {
+    parsedUrl: URL;
+    pinnedIp: string;
+    family: 4 | 6;
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'OPTIONS';
+    headers: Record<string, string>;
+    body?: string;
+  }): Promise<{
+    status: number;
+    statusText: string;
+    httpVersion: string;
+    latencyMs: number;
+    headers: Record<string, string>;
+    rawHeaders: string;
+    rawBody: string;
+    sizeBytes: number;
+    truncated: boolean;
+  }> {
+    return new Promise((resolve, reject) => {
+      const { parsedUrl, pinnedIp, family, method, headers, body } = opts;
+      const isHttps = parsedUrl.protocol === 'https:';
+      const port = parsedUrl.port ? Number(parsedUrl.port) : isHttps ? 443 : 80;
+      const reqPath = `${parsedUrl.pathname || '/'}${parsedUrl.search || ''}`;
+
+      const hasBody =
+        typeof body === 'string' &&
+        body.length > 0 &&
+        method !== 'GET' &&
+        method !== 'OPTIONS';
+      const bodyBuffer = hasBody ? Buffer.from(body, 'utf8') : null;
+
+      const outgoingHeaders: Record<string, string> = {
+        Host: parsedUrl.host,
+        'User-Agent': 'Cyrex-HTTP-Repeater/1.0',
+        Accept: '*/*',
+        ...headers,
+        Connection: 'close',
+      };
+      if (bodyBuffer) {
+        outgoingHeaders['Content-Length'] = String(bodyBuffer.byteLength);
+      }
+
+      const startNs = process.hrtime.bigint();
+      const requestOptions: https.RequestOptions = {
+        hostname: pinnedIp,
+        port,
+        path: reqPath,
+        method,
+        family,
+        timeout: REPEATER_TIMEOUT_MS,
+        headers: outgoingHeaders,
+        // Pin DNS lookup to validated IP so DNS rebinding cannot bypass SSRF checks
+        ...(isHttps ? { servername: parsedUrl.hostname, rejectUnauthorized: false } : {}),
+      };
+
+      const transport = isHttps ? https : http;
+      const req = transport.request(requestOptions, (res) => {
+        const chunks: Buffer[] = [];
+        let receivedBytes = 0;
+        let truncated = false;
+
+        res.on('data', (chunk: Buffer) => {
+          if (receivedBytes >= REPEATER_MAX_RESPONSE_BYTES) {
+            truncated = true;
+            res.destroy();
+            return;
+          }
+          const remaining = REPEATER_MAX_RESPONSE_BYTES - receivedBytes;
+          if (chunk.length > remaining) {
+            chunks.push(chunk.subarray(0, remaining));
+            receivedBytes += remaining;
+            truncated = true;
+            res.destroy();
+          } else {
+            chunks.push(chunk);
+            receivedBytes += chunk.length;
+          }
+        });
+
+        const finalize = () => {
+          const latencyMs = Math.max(
+            1,
+            Math.round(Number(process.hrtime.bigint() - startNs) / 1_000_000),
+          );
+          const status = res.statusCode || 0;
+          const statusText = res.statusMessage || http.STATUS_CODES[status] || '';
+          const httpVersion = res.httpVersion || '1.1';
+
+          const flatHeaders: Record<string, string> = {};
+          const rawHeaderLines: string[] = [`HTTP/${httpVersion} ${status} ${statusText}`.trim()];
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (v === undefined) continue;
+            const valueStr = Array.isArray(v) ? v.join(', ') : String(v);
+            flatHeaders[k] = valueStr;
+            if (Array.isArray(v)) {
+              for (const item of v) rawHeaderLines.push(`${k}: ${item}`);
+            } else {
+              rawHeaderLines.push(`${k}: ${v}`);
+            }
+          }
+
+          const rawBody = Buffer.concat(chunks).toString('utf8');
+          resolve({
+            status,
+            statusText,
+            httpVersion,
+            latencyMs,
+            headers: flatHeaders,
+            rawHeaders: rawHeaderLines.join('\n'),
+            rawBody,
+            sizeBytes: receivedBytes,
+            truncated,
+          });
+        };
+
+        res.on('end', finalize);
+        res.on('close', () => {
+          if (truncated) finalize();
+        });
+      });
+
+      req.setTimeout(REPEATER_TIMEOUT_MS, () => {
+        req.destroy(new Error('Request timed out after 10 seconds.'));
+      });
+
+      req.on('error', (err) => {
+        reject(err);
+      });
+
+      if (bodyBuffer) {
+        req.write(bodyBuffer);
+      }
+      req.end();
+    });
+  }
+
+  app.post('/api/repeater/send', async (req: Request, res: Response) => {
+    const clientIp = req.ip || 'unknown';
+    if (!checkRateLimit(`repeater:${clientIp}`, 30, 60_000)) {
+      res.status(429).json({
+        error: 'Rate limit exceeded. Wait a minute before sending more requests.',
+      });
+      return;
+    }
+
+    const parsed = repeaterRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid HTTP repeater request.',
+      });
+      return;
+    }
+
+    const { method, url, headers = [], body } = parsed.data;
+
+    let parsedUrl: URL;
+    let resolved: { ipv4: string[]; ipv6: string[] };
+    let pinned: { ip: string; family: 4 | 6 };
+    try {
+      parsedUrl = parseAndValidateTargetUrl(url);
+      resolved = await resolvePublicIps(parsedUrl.hostname);
+      pinned = getPreferredPublicIp(resolved);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Target URL blocked by SSRF policy.',
+      });
+      return;
+    }
+
+    // Sanitize custom request headers (block hop-by-hop headers and CRLF injection)
+    const cleanHeaders: Record<string, string> = {};
+    for (const row of headers) {
+      const key = row.key.trim();
+      if (!key) continue;
+      if (!HEADER_NAME_REGEX.test(key)) {
+        res.status(400).json({ error: `Invalid header name: "${key.slice(0, 40)}".` });
+        return;
+      }
+      const lower = key.toLowerCase();
+      if (BLOCKED_REQUEST_HEADERS.has(lower)) continue;
+      if (/[\r\n]/.test(row.value)) {
+        res.status(400).json({ error: `Header "${key}" contains invalid newline characters.` });
+        return;
+      }
+      cleanHeaders[key] = row.value.trim();
+    }
+
+    try {
+      const result = await sendPinnedHttpRequest({
+        parsedUrl,
+        pinnedIp: pinned.ip,
+        family: pinned.family,
+        method,
+        headers: cleanHeaders,
+        body,
+      });
+
+      const contentType =
+        result.headers['content-type'] || result.headers['Content-Type'] || '';
+      let formattedBody = result.rawBody;
+      let isJson = false;
+      const trimmedBody = result.rawBody.trim();
+      if (
+        trimmedBody.length > 0 &&
+        (contentType.toLowerCase().includes('json') ||
+          trimmedBody.startsWith('{') ||
+          trimmedBody.startsWith('['))
+      ) {
+        try {
+          formattedBody = JSON.stringify(JSON.parse(trimmedBody), null, 2);
+          isJson = true;
+        } catch {
+          formattedBody = result.rawBody;
+        }
+      }
+
+      res.json({
+        status: result.status,
+        statusText: result.statusText,
+        httpVersion: result.httpVersion,
+        latencyMs: result.latencyMs,
+        sizeBytes: result.sizeBytes,
+        headers: result.headers,
+        rawHeaders: result.rawHeaders,
+        body: formattedBody,
+        rawBody: result.rawBody,
+        contentType,
+        isJson,
+        truncated: result.truncated,
+        resolvedIp: pinned.ip,
+        targetUrl: parsedUrl.toString(),
+        redirectLocation: result.headers.location || null,
+        timestamp: new Date().toISOString(),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unable to complete HTTP request.';
+      const isTimeout = message.toLowerCase().includes('timed out');
+      res.status(isTimeout ? 504 : 502).json({ error: message });
+    }
+  });
+
+  // ------------------------------------------------------------------
   // CVE & Threat Intel — NIST NVD v2.0 + CISA KEV (In-Memory Cached)
   // ------------------------------------------------------------------
   const NVD_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
@@ -1794,6 +2069,163 @@ async function startServer() {
       };
 
       res.json(summaryData);
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // ------------------------------------------------------------------
+  // Cyrex AI Copilot Endpoint — Context-Aware Defensive Assistant
+  // ------------------------------------------------------------------
+  const copilotRequestSchema = z.object({
+    messages: z
+      .array(
+        z.object({
+          role: z.enum(['user', 'assistant']),
+          content: z.string().trim().min(1).max(6000),
+        }),
+      )
+      .min(1)
+      .max(16),
+    context: z
+      .object({
+        projectName: z.string().max(120),
+        clientName: z.string().max(120).optional(),
+        targetScope: z.string().max(500),
+        rulesOfEngagement: z.string().max(2000).optional(),
+        status: z.string().max(40).optional(),
+        findings: z
+          .array(
+            z.object({
+              title: z.string().max(160),
+              severity: z.enum(['Critical', 'High', 'Medium', 'Low', 'Info']),
+              cvssScore: z.number().min(0).max(10),
+              cweId: z.string().max(32).optional(),
+              affectedAsset: z.string().max(250).optional(),
+              status: z.string().max(32),
+              remediation: z.string().max(600).optional(),
+            }),
+          )
+          .max(40)
+          .optional(),
+        reconScans: z
+          .array(
+            z.object({
+              target: z.string().max(255),
+              scanType: z.string().max(64),
+              status: z.string().max(32),
+              summary: z.string().max(500),
+              highlights: z.array(z.string().max(240)).max(8).optional(),
+            }),
+          )
+          .max(20)
+          .optional(),
+      })
+      .nullable()
+      .optional(),
+  });
+
+  app.post('/api/ai/copilot', async (req: Request, res: Response) => {
+    const clientIp = req.ip || 'unknown';
+    if (!checkRateLimit(`copilot:${clientIp}`, 20, 60_000)) {
+      res.status(429).json({
+        error: 'Rate limit exceeded. Please wait a minute before sending more Copilot messages.',
+      });
+      return;
+    }
+
+    const parsed = copilotRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid Copilot request payload.',
+      });
+      return;
+    }
+
+    const { messages, context } = parsed.data;
+
+    let contextBlock = 'No active engagement is currently selected.';
+    let findingCount = 0;
+    let scanCount = 0;
+
+    if (context) {
+      const findingList = context.findings || [];
+      const scanList = context.reconScans || [];
+      findingCount = findingList.length;
+      scanCount = scanList.length;
+
+      const findingsSummary =
+        findingList.length > 0
+          ? findingList
+              .map(
+                (f, idx) =>
+                  `${idx + 1}. [${f.severity} / CVSS ${f.cvssScore.toFixed(1)} / ${f.status}] ${f.title}` +
+                  `${f.cweId ? ` (${f.cweId})` : ''}` +
+                  `${f.affectedAsset ? ` — Asset: ${f.affectedAsset}` : ''}` +
+                  `${f.remediation ? ` | Current guidance: ${f.remediation}` : ''}`,
+              )
+              .join('\n')
+          : 'None logged yet.';
+
+      const reconSummary =
+        scanList.length > 0
+          ? scanList
+              .map(
+                (s, idx) =>
+                  `${idx + 1}. ${s.target} [${s.scanType} · ${s.status}]: ${s.summary}` +
+                  (s.highlights && s.highlights.length > 0
+                    ? ` (Highlights: ${s.highlights.join('; ')})`
+                    : ''),
+              )
+              .join('\n')
+          : 'No saved recon scans yet.';
+
+      contextBlock = [
+        `Active Engagement: ${context.projectName}${context.clientName ? ` (Client: ${context.clientName})` : ''}`,
+        `Status: ${context.status || 'Active'}`,
+        `Target Scope: ${context.targetScope}`,
+        `Rules of Engagement: ${context.rulesOfEngagement || 'Standard authorized scope.'}`,
+        '',
+        `Latest Recon Results (${scanList.length}):`,
+        reconSummary,
+        '',
+        `Logged Findings (${findingList.length}):`,
+        findingsSummary,
+      ].join('\n');
+    }
+
+    const transcript =
+      messages.length === 1
+        ? messages[0].content
+        : messages
+            .map((m) => `${m.role === 'user' ? 'User' : 'Cyrex Copilot'}: ${m.content}`)
+            .join('\n\n');
+
+    try {
+      const ai = getGeminiClient();
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        store: false,
+        generation_config: { thinking_level: 'low' },
+        system_instruction:
+          'You are Cyrex AI Copilot, a concise senior defensive cybersecurity engineer embedded inside an authorized penetration testing workbench. Use the active engagement context strictly — never invent assets, scans, or findings that are not present. Format answers cleanly with Markdown headings, concise bullets, and fenced code blocks with language tags (e.g., ```ts, ```bash, ```nginx, ```yaml) whenever giving remediation patches, configurations, or safe defensive verification commands. Stay strictly within authorized defensive testing and remediation; never generate destructive payloads or weaponized exploits.\n\n--- ACTIVE ENGAGEMENT CONTEXT ---\n' +
+          contextBlock,
+        input: transcript,
+      });
+
+      const reply = interaction.output_text?.trim();
+      if (!reply) {
+        res.status(502).json({ error: 'Copilot returned an empty response. Please try again.' });
+        return;
+      }
+
+      res.json({
+        reply,
+        contextAttached: context
+          ? { projectName: context.projectName, findingCount, scanCount }
+          : null,
+      });
     } catch (err) {
       const formatted = formatGeminiError(err);
       res.status(formatted.status).json({ error: formatted.message });
